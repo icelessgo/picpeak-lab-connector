@@ -67,6 +67,16 @@ npm test            # Unit + integration tests (native node:test)
 npm run conformance # Runs PicPeak's unmodified printLabConnectorConformance.test.js over HTTP
 ```
 
+## CI/CD & GHCR Publishing
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes to `main`, pull requests, and `v*` tags:
+
+- **`test`**: Runs `npm test`, validates `presets/*.json`, and smoke-tests `node bin/cli.js --init` on Node 22.
+- **`conformance`**: Optional job gated on the repository variable `PICPEAK_UPSTREAM_REPO` (e.g. `owner/picpeak`, with optional `PICPEAK_UPSTREAM_REF`). Skips cleanly with a notice when unset so CI stays green out of the box.
+- **`docker`**: Builds `linux/amd64` and `linux/arm64` images from [`Dockerfile`](Dockerfile) on every PR/push (no push on PRs or `main`). Pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) publishes to `ghcr.io/<github-owner>/<repo>` with semver tags (`v0.2.0`, `0.2.0`, `0.2`, `v0`).
+
+Once published, replace `<owner>` in [`docker-compose.example.yml`](docker-compose.example.yml) and [`examples/prodigi/docker-compose.yml`](examples/prodigi/docker-compose.yml) with your GitHub owner/org name.
+
 ## Future Tier 2 Multi-Tenant Seam
 
 Every route resolves a `TenantConfig` via `src/tenants/resolver.js` before invoking an adapter, and adapters never read `process.env`. Upgrading to a multi-tenant hosted gateway requires swapping `singleTenantShim.js` for a DB/Redis-backed resolver, replacing the in-memory `IdempotencyCache` / `ArtworkProxyGrantStore` with shared stores, and encrypting per-tenant credentials — with zero adapter rewrites.
