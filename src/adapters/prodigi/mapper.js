@@ -6,6 +6,12 @@ const { CONTRACT_VERSION } = require('../../contract/schema');
 const { canonicalizeJson } = require('../../core/idempotencyCache');
 const { redactSecret } = require('./client');
 
+/**
+ * Prodigi API v5 <-> `print-lab-connector/v1` mapper.
+ * Verified live against `https://api.prodigi.com/v5` (`/quotes/order`, `/orders`,
+ * `/orders/{id}`, `/orders/{id}:cancel`).
+ */
+
 const ZERO_DECIMAL_CURRENCIES = new Set([
   'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW',
   'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'
@@ -29,9 +35,7 @@ function getCurrencyMinorDigits(currency) {
 }
 
 /**
- * Converts a Prodigi major-unit decimal string (e.g. "12.34") into an exact
- * integer minor-unit amount (e.g. 1234) using BigInt arithmetic to avoid
- * IEEE-754 floating-point drift. Rounds half-up if extra fractional digits exist.
+ * Exact BigInt major-unit decimal string -> integer minor units (half-up rounding).
  */
 function majorToMinorUnits(amount, currency = 'EUR') {
   const raw = typeof amount === 'number' && Number.isFinite(amount)
@@ -49,9 +53,8 @@ function majorToMinorUnits(amount, currency = 'EUR') {
   const digits = getCurrencyMinorDigits(currency);
   const [intPart, fracPart = ''] = raw.split('.');
   const scale = 10n ** BigInt(digits);
-  const intValue = BigInt(intPart) * scale;
+  let minorBigInt = BigInt(intPart) * scale;
 
-  let minorBigInt = intValue;
   if (digits > 0) {
     const padded = fracPart.padEnd(digits + 1, '0');
     const kept = BigInt(padded.slice(0, digits));
@@ -123,16 +126,20 @@ function extractItemOptions(externalOptions = {}) {
   return { printArea, sizing, attributes };
 }
 
+/**
+ * Maps `QuoteRequest` into Prodigi v5 `POST /v5/quotes/order`.
+ */
 function mapQuoteRequestToProdigi(quoteReq) {
   const payload = {
     shippingMethod: quoteReq.shippingServiceCode,
-    destinationCountryCode: quoteReq.recipient.country,
+    shippingAddress: {
+      countryCode: quoteReq.recipient.country
+    },
     items: quoteReq.items.map((item) => {
-      const { printArea, attributes } = extractItemOptions(item.externalOptions);
+      const { attributes } = extractItemOptions(item.externalOptions);
       const entry = {
-        sku: item.externalProductCode,
-        copies: item.quantity,
-        assets: [{ printArea }]
+        catalogueVariantId: item.externalProductCode,
+        quantity: item.quantity
       };
       if (Object.keys(attributes).length > 0) {
         entry.attributes = attributes;
@@ -141,71 +148,69 @@ function mapQuoteRequestToProdigi(quoteReq) {
     })
   };
   if (quoteReq.currencyHint) {
-    payload.currencyCode = quoteReq.currencyHint;
+    payload.currency = quoteReq.currencyHint;
   }
   return payload;
 }
 
+/**
+ * Maps Prodigi v5 `POST /v5/quotes/order` (`{ data: { items, shipping, tax, total, shippingOptions } }`)
+ * into `print-lab-connector/v1` `QuoteResponse`.
+ */
 function mapProdigiQuoteResponseToV1(prodigiResp, quoteReq, { mode, nowMs = Date.now() }) {
-  const quotes = Array.isArray(prodigiResp?.quotes) ? prodigiResp.quotes : [];
-  if (quotes.length === 0) {
-    throw new ConnectorError(
-      'Prodigi returned no quotes for the requested items and shipping method',
-      422,
-      'QUOTE_REJECTED'
-    );
+  const data = prodigiResp?.data || prodigiResp;
+  if (!data || typeof data !== 'object') {
+    throw new ConnectorError('Prodigi v5 quote response is missing data', 502, 'PRODIGI_INVALID_RESPONSE');
   }
-  const desiredMethod = String(quoteReq.shippingServiceCode || '').toLowerCase();
-  const matched = quotes.find(
-    (q) => typeof q?.shipmentMethod === 'string' && q.shipmentMethod.toLowerCase() === desiredMethod
-  );
-  const selected = matched || quotes[0];
 
-  const costSummary = selected?.costSummary;
-  if (!costSummary || !costSummary.items) {
-    throw new ConnectorError(
-      'Prodigi quote response is missing costSummary',
-      502,
-      'PRODIGI_INVALID_RESPONSE'
+  const options = Array.isArray(data.shippingOptions) ? data.shippingOptions : [];
+  const desiredMethod = String(quoteReq.shippingServiceCode || '').toLowerCase();
+  const matchedOption = options.find(
+    (opt) => typeof opt?.method === 'string' && opt.method.toLowerCase() === desiredMethod
+  );
+
+  const selected = matchedOption || (data.items ? data : options[0]);
+  if (!selected || !selected.items) {
+    throw new ConnectorError('Prodigi v5 quote response is missing items pricing', 502, 'PRODIGI_INVALID_RESPONSE');
+  }
+
+  const warnings = [];
+  if (options.length > 0 && !matchedOption && !data.items) {
+    warnings.push(
+      `Prodigi did not return shipping method "${quoteReq.shippingServiceCode}"; fell back to "${selected.method}".`
     );
   }
 
   const currency = String(
-    costSummary.totalCost?.currency ||
-    costSummary.items?.currency ||
-    costSummary.shipping?.currency ||
+    selected.total?.currency ||
+    selected.items?.currency ||
+    selected.shipping?.currency ||
     quoteReq.currencyHint ||
     'EUR'
   ).toUpperCase();
 
-  const itemsTotalMinor = majorToMinorUnits(costSummary.items.amount, currency);
-  const shippingMinor = costSummary.shipping
-    ? majorToMinorUnits(costSummary.shipping.amount, currency)
-    : 0;
-
-  const warnings = [];
-  if (!matched && selected?.shipmentMethod) {
-    warnings.push(
-      `Prodigi did not return shipping method "${quoteReq.shippingServiceCode}"; fell back to "${selected.shipmentMethod}".`
-    );
-  }
+  const itemsTotalMinor = majorToMinorUnits(selected.items.amount, currency);
+  const shippingCost = selected.shipping || selected.cost;
   let isEstimate = false;
-  let taxMinor = 0;
+  let shippingMinor = 0;
 
-  if (costSummary.totalTax && costSummary.totalTax.amount !== undefined && costSummary.totalTax.amount !== null) {
-    taxMinor = majorToMinorUnits(costSummary.totalTax.amount, currency);
+  if (shippingCost && shippingCost.amount !== undefined && shippingCost.amount !== null) {
+    shippingMinor = majorToMinorUnits(shippingCost.amount, currency);
+  } else {
+    isEstimate = true;
+    warnings.push('Shipping amount was omitted by Prodigi.');
+  }
+
+  let taxMinor = 0;
+  if (selected.tax && selected.tax.amount !== undefined && selected.tax.amount !== null) {
+    taxMinor = majorToMinorUnits(selected.tax.amount, currency);
   } else {
     isEstimate = true;
     warnings.push('Tax amount was omitted by Prodigi; quote total is an estimate excluding tax.');
   }
 
-  if (!costSummary.shipping || costSummary.shipping.amount === undefined) {
-    isEstimate = true;
-    warnings.push('Shipping amount was omitted by Prodigi.');
-  }
-
-  const totalMinor = costSummary.totalCost && costSummary.totalCost.amount !== undefined
-    ? majorToMinorUnits(costSummary.totalCost.amount, currency)
+  const totalMinor = selected.total && selected.total.amount !== undefined && selected.total.amount !== null
+    ? majorToMinorUnits(selected.total.amount, currency)
     : itemsTotalMinor + shippingMinor + taxMinor;
 
   if (quoteReq.currencyHint && currency !== quoteReq.currencyHint) {
@@ -233,7 +238,7 @@ function mapProdigiQuoteResponseToV1(prodigiResp, quoteReq, { mode, nowMs = Date
     shippingMinor,
     taxMinor,
     totalMinor,
-    taxIncluded: Boolean(selected.taxIncluded),
+    taxIncluded: false,
     isEstimate,
     expiresAt: new Date(nowMs + QUOTE_TTL_MS).toISOString(),
     warnings: warnings.slice(0, 20)
@@ -259,7 +264,10 @@ function mapRecipientToProdigi(recipient) {
   return out;
 }
 
-function mapSubmissionRequestToProdigi(submissionReq, { idempotencyKey, resolvedArtwork = null } = {}) {
+/**
+ * Maps `SubmissionRequest` into Prodigi v5 `POST /v5/orders` with `submit: true`.
+ */
+function mapSubmissionRequestToProdigi(submissionReq, { resolvedArtwork = null } = {}) {
   const artworkByIndex = new Map();
   if (Array.isArray(resolvedArtwork)) {
     for (const entry of resolvedArtwork) {
@@ -269,17 +277,18 @@ function mapSubmissionRequestToProdigi(submissionReq, { idempotencyKey, resolved
     }
   }
 
-  const payload = {
+  return {
     merchantReference: submissionReq.submissionId,
     shippingMethod: submissionReq.shippingServiceCode,
+    submit: true,
     recipient: mapRecipientToProdigi(submissionReq.recipient),
     items: submissionReq.items.map((item) => {
       const { printArea, sizing, attributes } = extractItemOptions(item.externalOptions);
       const assetUrl = artworkByIndex.get(item.orderItemIndex) || item.artwork.url;
       const entry = {
         merchantReference: String(item.orderItemIndex),
-        sku: item.externalProductCode,
-        copies: item.quantity,
+        catalogueVariantId: item.externalProductCode,
+        quantity: item.quantity,
         sizing,
         assets: [{ printArea, url: assetUrl }]
       };
@@ -289,11 +298,6 @@ function mapSubmissionRequestToProdigi(submissionReq, { idempotencyKey, resolved
       return entry;
     })
   };
-
-  if (idempotencyKey) {
-    payload.idempotencyKey = normalizeProdigiIdempotencyKey(idempotencyKey);
-  }
-  return payload;
 }
 
 function resolveOrderItemIndex(prodigiItem, fallbackIndex) {
@@ -307,14 +311,14 @@ function resolveOrderItemIndex(prodigiItem, fallbackIndex) {
   return fallbackIndex;
 }
 
-function mapShipmentStatus(rawStatus, deliveredDate, dispatchDate) {
-  if (deliveredDate) return 'delivered';
+function mapShipmentStatus(rawStatus, deliveredAt, shippedAt) {
+  if (deliveredAt) return 'delivered';
   const normalized = String(rawStatus || '').toLowerCase();
   if (normalized.includes('deliver')) return 'delivered';
   if (normalized.includes('except') || normalized.includes('fail') || normalized.includes('return')) {
     return 'exception';
   }
-  if (normalized.includes('transit') || normalized.includes('ship') || normalized.includes('dispatch') || dispatchDate) {
+  if (normalized.includes('transit') || normalized.includes('ship') || normalized.includes('dispatch') || shippedAt) {
     return 'in_transit';
   }
   return 'created';
@@ -322,10 +326,9 @@ function mapShipmentStatus(rawStatus, deliveredDate, dispatchDate) {
 
 function mapProdigiOrderInternals(prodigiOrder) {
   const orderId = String(prodigiOrder?.id || '');
-  const stage = String(prodigiOrder?.status?.stage || 'InProgress');
-  const stageLower = stage.toLowerCase();
-  const details = prodigiOrder?.status?.details || {};
-  const issues = Array.isArray(prodigiOrder?.status?.issues) ? prodigiOrder.status.issues : [];
+  const rawStatus = String(prodigiOrder?.status || 'pending_submission');
+  const statusLower = rawStatus.toLowerCase();
+  const issues = Array.isArray(prodigiOrder?.issues) ? prodigiOrder.issues : [];
   const rawItems = Array.isArray(prodigiOrder?.items) ? prodigiOrder.items : [];
   const rawShipments = Array.isArray(prodigiOrder?.shipments) ? prodigiOrder.shipments : [];
 
@@ -334,18 +337,18 @@ function mapProdigiOrderInternals(prodigiOrder) {
   const failedItemIds = new Set();
 
   for (const issue of issues) {
-    const errCode = String(issue?.errorCode || '').toLowerCase();
-    const desc = String(issue?.description || '').toLowerCase();
-    if (issue?.objectId && (errCode.includes('error') || errCode.includes('fail') || errCode.includes('cancel') || desc.includes('cancel') || desc.includes('error'))) {
-      failedItemIds.add(String(issue.objectId));
+    const sev = String(issue?.severity || '').toLowerCase();
+    const msg = String(issue?.message || '').toLowerCase();
+    if (sev === 'error' || msg.includes('error') || msg.includes('cancel')) {
+      const idMatch = /\bitem\s+(\d+)\b/i.exec(issue?.message || '');
+      if (idMatch) failedItemIds.add(idMatch[1]);
+      if (issue?.itemId) failedItemIds.add(String(issue.itemId));
     }
   }
 
   rawItems.forEach((item, idx) => {
     const orderItemIndex = resolveOrderItemIndex(item, idx);
-    if (item?.id) {
-      itemIndexById.set(String(item.id), orderItemIndex);
-    }
+    if (item?.id) itemIndexById.set(String(item.id), orderItemIndex);
   });
 
   const shipments = [];
@@ -353,7 +356,8 @@ function mapProdigiOrderInternals(prodigiOrder) {
     const rawShipmentItems = Array.isArray(rawShipment?.items) ? rawShipment.items : [];
     const mappedItems = [];
     for (const sItem of rawShipmentItems) {
-      const idx = itemIndexById.get(String(sItem?.itemId || sItem?.id || ''));
+      const key = String(sItem?.itemId ?? sItem?.id ?? '');
+      const idx = itemIndexById.get(key);
       if (idx === undefined) continue;
       const qty = Number.isSafeInteger(sItem?.quantity) && sItem.quantity >= 1 ? sItem.quantity : 1;
       mappedItems.push({ orderItemIndex: idx, quantity: qty });
@@ -361,18 +365,18 @@ function mapProdigiOrderInternals(prodigiOrder) {
     }
     if (mappedItems.length === 0) continue;
 
-    const shippedAt = rawShipment?.dispatchDate
-      ? normalizeIsoTimestamp(rawShipment.dispatchDate, undefined)
+    const shippedAt = rawShipment?.dispatchDate || rawShipment?.shippedAt
+      ? normalizeIsoTimestamp(rawShipment.dispatchDate || rawShipment.shippedAt, undefined)
       : undefined;
-    const deliveredAt = rawShipment?.deliveredDate
-      ? normalizeIsoTimestamp(rawShipment.deliveredDate, undefined)
+    const deliveredAt = rawShipment?.deliveredDate || rawShipment?.deliveredAt
+      ? normalizeIsoTimestamp(rawShipment.deliveredDate || rawShipment.deliveredAt, undefined)
       : undefined;
-    const trackingUrl = sanitizeTrackingUrl(rawShipment?.tracking?.url);
+    const trackingUrl = sanitizeTrackingUrl(rawShipment?.tracking?.url || rawShipment?.trackingUrl);
 
     const shipment = {
       externalShipmentId: String(rawShipment?.id || `ship-${shipments.length + 1}`),
-      carrier: String(rawShipment?.carrier?.name || 'Unknown carrier').slice(0, 120),
-      trackingNumber: String(rawShipment?.tracking?.number || 'PENDING').slice(0, 200),
+      carrier: String(rawShipment?.carrier?.name || rawShipment?.carrier || 'Unknown carrier').slice(0, 120),
+      trackingNumber: String(rawShipment?.tracking?.number || rawShipment?.trackingNumber || 'PENDING').slice(0, 200),
       status: mapShipmentStatus(rawShipment?.status, deliveredAt, shippedAt),
       items: mappedItems
     };
@@ -383,33 +387,32 @@ function mapProdigiOrderInternals(prodigiOrder) {
     shipments.push(shipment);
   }
 
-  const downloadStatus = String(details.downloadAssets || '').toLowerCase();
-  const inProdStatus = String(details.inProduction || '').toLowerCase();
-  const isOrderCancelled = stageLower === 'cancelled';
-  const isAwaitingAssets =
-    stageLower === 'draft' ||
-    downloadStatus === 'notstarted' ||
-    downloadStatus === 'inprogress';
+  const isCancelled = statusLower === 'cancelled' || statusLower === 'canceled';
+  const isQueued =
+    statusLower === 'draft' ||
+    statusLower === 'pending_submission' ||
+    statusLower === 'on_hold' ||
+    statusLower === 'awaiting_assets';
 
   const lineAllocations = rawItems.map((item, idx) => {
     const orderItemIndex = resolveOrderItemIndex(item, idx);
-    const quantity = Number.isSafeInteger(item?.copies) && item.copies >= 1 ? item.copies : 1;
+    const quantity = Number.isSafeInteger(item?.quantity) && item.quantity >= 1 ? item.quantity : 1;
     const itemStatusLower = String(item?.status || '').toLowerCase();
     const shippedQty = shippedQtyByIndex.get(orderItemIndex) || 0;
     const hasFailure =
       failedItemIds.has(String(item?.id || '')) ||
-      itemStatusLower === 'cancelled' ||
       itemStatusLower === 'error' ||
-      itemStatusLower === 'failed';
+      itemStatusLower === 'failed' ||
+      itemStatusLower === 'cancelled';
 
     let status;
-    if (isOrderCancelled) {
+    if (isCancelled) {
       status = 'cancelled';
     } else if (hasFailure) {
       status = 'failed';
     } else if (shippedQty >= quantity) {
       status = 'dispatched';
-    } else if (inProdStatus === 'inprogress' || inProdStatus === 'complete' || (!isAwaitingAssets && stageLower === 'inprogress')) {
+    } else if (statusLower === 'in_progress' || statusLower === 'in_production' || itemStatusLower === 'in_production') {
       status = 'in_production';
     } else {
       status = 'allocated';
@@ -419,15 +422,15 @@ function mapProdigiOrderInternals(prodigiOrder) {
       orderItemIndex,
       quantity,
       status,
-      rawStatus: String(item?.status || stage).slice(0, 128)
+      rawStatus: String(item?.status || rawStatus).slice(0, 128)
     };
   });
 
   const externalOrderStatus = computeRolledUpOrderStatus({
-    isOrderCancelled,
-    isAwaitingAssets,
+    isCancelled,
+    isQueued,
     lineAllocations,
-    stageLower
+    statusLower
   });
 
   const externalOrders = orderId && lineAllocations.length > 0
@@ -435,7 +438,7 @@ function mapProdigiOrderInternals(prodigiOrder) {
         {
           externalOrderId: orderId,
           status: externalOrderStatus,
-          rawProviderStatus: stage.slice(0, 200),
+          rawProviderStatus: rawStatus.slice(0, 200),
           lineAllocations
         }
       ]
@@ -443,9 +446,9 @@ function mapProdigiOrderInternals(prodigiOrder) {
 
   return {
     orderId,
-    stage,
-    isOrderCancelled,
-    isAwaitingAssets,
+    rawStatus,
+    isCancelled,
+    isQueued,
     externalOrderStatus,
     externalOrders,
     shipments,
@@ -453,11 +456,11 @@ function mapProdigiOrderInternals(prodigiOrder) {
   };
 }
 
-function computeRolledUpOrderStatus({ isOrderCancelled, isAwaitingAssets, lineAllocations, stageLower }) {
-  if (isOrderCancelled) return 'cancelled';
+function computeRolledUpOrderStatus({ isCancelled, isQueued, lineAllocations, statusLower }) {
+  if (isCancelled) return 'cancelled';
   if (lineAllocations.length === 0) {
-    if (stageLower === 'complete') return 'dispatched';
-    if (isAwaitingAssets) return 'queued';
+    if (statusLower === 'failed' || statusLower === 'error') return 'failed';
+    if (isQueued) return 'queued';
     return 'accepted';
   }
   const statuses = lineAllocations.map((line) => line.status);
@@ -470,36 +473,39 @@ function computeRolledUpOrderStatus({ isOrderCancelled, isAwaitingAssets, lineAl
   if (dispatchedCount > 0) return 'partially_dispatched';
   if (failedCount === statuses.length) return 'failed';
   if (statuses.some((s) => s === 'in_production')) return 'in_production';
-  if (isAwaitingAssets) return 'queued';
+  if (isQueued) return 'queued';
   return 'accepted';
 }
 
-function mapProdigiOrderToSubmissionResponse(prodigiOrder, { mode, submissionId, outcome = null }) {
+function mapProdigiOrderToSubmissionResponse(prodigiOrder, { mode, submissionId, apiKey = '' }) {
   const mapped = mapProdigiOrderInternals(prodigiOrder);
-  const outcomeLower = String(outcome || '').toLowerCase();
 
-  if (mapped.isOrderCancelled || outcomeLower === 'validationfailed' || outcomeLower === 'failure') {
+  if (mapped.isCancelled || mapped.rawStatus.toLowerCase() === 'failed') {
     const firstIssue = mapped.issues[0];
+    const rejectionCode = redactSecret(
+      String(firstIssue?.code || 'SUBMISSION_REJECTED'),
+      apiKey
+    ).slice(0, 64) || 'SUBMISSION_REJECTED';
+    const rejectionMessage = redactSecret(
+      String(firstIssue?.message || `Prodigi rejected submission (${mapped.rawStatus})`),
+      apiKey
+    ).slice(0, 500) || 'Prodigi rejected submission';
     return {
       contractVersion: CONTRACT_VERSION,
       mode,
       submissionId,
       status: 'rejected',
       externalOrders: [],
-      rejectionCode: String(firstIssue?.errorCode || 'SUBMISSION_REJECTED').slice(0, 64),
-      rejectionMessage: String(firstIssue?.description || `Prodigi rejected submission (${outcome || mapped.stage})`).slice(0, 500)
+      rejectionCode,
+      rejectionMessage
     };
   }
-
-  const status = mapped.isAwaitingAssets || outcomeLower === 'createdwithissues'
-    ? 'queued'
-    : 'accepted';
 
   const response = {
     contractVersion: CONTRACT_VERSION,
     mode,
     submissionId,
-    status,
+    status: mapped.isQueued ? 'queued' : 'accepted',
     externalOrders: mapped.externalOrders
   };
   if (mapped.orderId) {
@@ -508,7 +514,7 @@ function mapProdigiOrderToSubmissionResponse(prodigiOrder, { mode, submissionId,
   return response;
 }
 
-function mapProdigiOrderToSubmissionStatusResponse(prodigiOrder, { mode, submissionId, nowIso = new Date().toISOString() }) {
+function mapProdigiOrderToSubmissionStatusResponse(prodigiOrder, { mode, submissionId, nowIso = new Date().toISOString(), apiKey = '' }) {
   const mapped = mapProdigiOrderInternals(prodigiOrder);
   let status;
   switch (mapped.externalOrderStatus) {
@@ -534,19 +540,19 @@ function mapProdigiOrderToSubmissionStatusResponse(prodigiOrder, { mode, submiss
     status,
     externalOrders: mapped.externalOrders,
     shipments: mapped.shipments,
-    rawProviderStatus: mapped.stage.slice(0, 200),
-    updatedAt: normalizeIsoTimestamp(prodigiOrder?.lastUpdated || prodigiOrder?.created, nowIso)
+    rawProviderStatus: mapped.rawStatus.slice(0, 200),
+    updatedAt: normalizeIsoTimestamp(prodigiOrder?.updatedAt || prodigiOrder?.createdAt, nowIso)
   };
   if (mapped.orderId) {
     response.providerSubmissionRef = mapped.orderId;
   }
   if (status === 'failed' && mapped.issues.length > 0) {
     const firstIssue = mapped.issues[0];
-    if (firstIssue?.errorCode) {
-      response.rejectionCode = String(firstIssue.errorCode).slice(0, 64);
+    if (firstIssue?.code) {
+      response.rejectionCode = redactSecret(String(firstIssue.code), apiKey).slice(0, 64) || 'ORDER_FAILED';
     }
-    if (firstIssue?.description) {
-      response.rejectionMessage = String(firstIssue.description).slice(0, 500);
+    if (firstIssue?.message) {
+      response.rejectionMessage = redactSecret(String(firstIssue.message), apiKey).slice(0, 500) || 'Prodigi order failed';
     }
   }
   return response;
@@ -560,28 +566,15 @@ function extractProdigiErrorSummary(body, fallbackText = '') {
   if (typeof body.message === 'string' && body.message.trim()) {
     parts.push(body.message.trim());
   }
-  if (typeof body.error === 'string' && body.error.trim()) {
-    parts.push(body.error.trim());
-  }
-  if (body.failures && typeof body.failures === 'object') {
-    for (const [field, entries] of Object.entries(body.failures)) {
-      if (Array.isArray(entries)) {
-        for (const entry of entries) {
-          const msg = typeof entry === 'string' ? entry : (entry?.message || entry?.description || JSON.stringify(entry));
-          parts.push(`${field}: ${msg}`);
-        }
-      } else {
-        parts.push(`${field}: ${String(entries)}`);
-      }
-    }
-  }
-  if (Array.isArray(body.errors)) {
-    for (const err of body.errors) {
-      parts.push(typeof err === 'string' ? err : (err?.message || err?.description || JSON.stringify(err)));
+  if (Array.isArray(body.issues)) {
+    for (const issue of body.issues) {
+      const label = issue?.field ? `${issue.field}: ` : '';
+      const msg = issue?.message || issue?.code || JSON.stringify(issue);
+      parts.push(`${label}${msg}`);
     }
   }
   const combined = parts.join('; ').trim();
-  return combined || fallbackText || `Prodigi outcome: ${body.outcome || 'Error'}`;
+  return combined || fallbackText || 'Prodigi API rejected the request';
 }
 
 function mapProdigiError(statusCode, body, { fallbackCode = 'PRODIGI_ERROR', fallbackText = '', apiKey = '' } = {}) {
@@ -592,9 +585,9 @@ function mapProdigiError(statusCode, body, { fallbackCode = 'PRODIGI_ERROR', fal
   let code = fallbackCode;
   if (statusCode === 401 || statusCode === 403) {
     code = 'INVALID_API_KEY';
-  } else if (/\bsku\b/.test(lower) || /\bproduct\b/.test(lower)) {
+  } else if (/\bcataloguevariantid\b/.test(lower) || /\bsku\b/.test(lower) || /\bproduct\b/.test(lower)) {
     code = 'UNKNOWN_SKU';
-  } else if (/\bcountry\b/.test(lower) || /\baddress\b/.test(lower) || /\brecipient\b/.test(lower) || /\bpostal\b/.test(lower)) {
+  } else if (/\bcountry\b/.test(lower) || /\bcountrycode\b/.test(lower) || /\baddress\b/.test(lower) || /\brecipient\b/.test(lower) || /\bpostal\b/.test(lower)) {
     code = 'INVALID_ADDRESS';
   } else if (/\bpayment\b/.test(lower) || /\bfunds?\b/.test(lower) || /\bbalance\b/.test(lower) || /\bcredit\b/.test(lower)) {
     code = 'PAYMENT_FAILED';

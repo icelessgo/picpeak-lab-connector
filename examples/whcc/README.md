@@ -14,7 +14,7 @@ Drop-in Tier 1 DIY setup for the **WHCC Fulfillment API (`2026-10`)** (`test` â†
      -e LAB_PROVIDER=whcc \
      -e LAB_MODE=test \
      -e WHCC_API_KEY=<your-whcc-sandbox-bearer-token> \
-     ghcr.io/icelessgo/picpeak-lab-connector:v0.3.0 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.4.0 --init
 
    # Or locally with Node 22+
    LAB_PROVIDER=whcc LAB_MODE=test WHCC_API_KEY=<your-whcc-sandbox-bearer-token> node ../../bin/cli.js --init

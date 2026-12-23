@@ -1,11 +1,23 @@
 'use strict';
 
-const { ConnectorError, ConfigurationError } = require('../../contract/errors');
+const { ConnectorError, ConfigurationError, ModeMismatchError, UnauthorizedError } = require('../../contract/errors');
 const { MODES } = require('../../contract/schema');
 
+/**
+ * Official Prodigi API v5 base URL.
+ * Both sandbox and live environments share `https://api.prodigi.com/v5`; the
+ * API key prefix (`sandbox_` vs `live_`) strictly selects the environment.
+ * Verified live against `https://api.prodigi.com/v5`.
+ */
+const PRODIGI_V5_BASE_URL = 'https://api.prodigi.com/v5';
 const PRODIGI_BASE_URLS = Object.freeze({
-  test: 'https://api.sandbox.prodigi.com/v4.0',
-  live: 'https://api.prodigi.com/v4.0'
+  test: PRODIGI_V5_BASE_URL,
+  live: PRODIGI_V5_BASE_URL
+});
+
+const PRODIGI_KEY_PREFIXES = Object.freeze({
+  test: 'sandbox_',
+  live: 'live_'
 });
 
 const PRODIGI_ENV_LABELS = Object.freeze({
@@ -13,16 +25,47 @@ const PRODIGI_ENV_LABELS = Object.freeze({
   live: 'LIVE'
 });
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
-
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 function getOppositeMode(mode) {
   if (!MODES.includes(mode)) {
     throw new ConfigurationError(`Invalid mode "${mode}" for Prodigi client`);
   }
   return mode === 'test' ? 'live' : 'test';
+}
+
+/**
+ * Validates that a Prodigi v5 API key carries the required `sandbox_` or `live_` prefix
+ * matching `mode`. Throws `ModeMismatchError` immediately on swapped keys without
+ * needing a network round-trip.
+ */
+function assertProdigiV5KeyPrefix(mode, apiKey) {
+  if (!MODES.includes(mode)) {
+    throw new ConfigurationError(`Invalid mode "${mode}" for Prodigi client`);
+  }
+  const clean = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!clean) {
+    throw new ConfigurationError('Prodigi API key is required', 'MISSING_API_KEY');
+  }
+  const expectedPrefix = PRODIGI_KEY_PREFIXES[mode];
+  const oppositeMode = getOppositeMode(mode);
+  const oppositePrefix = PRODIGI_KEY_PREFIXES[oppositeMode];
+
+  if (clean.startsWith(oppositePrefix)) {
+    throw new ModeMismatchError(
+      `FATAL: LAB_MODE=${mode} was configured, but PRODIGI_API_KEY carries the Prodigi ${PRODIGI_ENV_LABELS[oppositeMode]} prefix ("${oppositePrefix}"). Refusing to start.`,
+      { expectedMode: mode, authenticatedMode: oppositeMode }
+    );
+  }
+  if (!clean.startsWith(expectedPrefix)) {
+    throw new UnauthorizedError(
+      `Invalid PRODIGI_API_KEY for Prodigi v5 LAB_MODE=${mode}: key must begin with "${expectedPrefix}"`,
+      'INVALID_API_KEY'
+    );
+  }
+  return clean;
 }
 
 function validateOverrideUrl(overrideUrl, { mode = null, label = 'Prodigi apiBaseUrlOverride' } = {}) {
@@ -49,10 +92,16 @@ function validateOverrideUrl(overrideUrl, { mode = null, label = 'Prodigi apiBas
     );
   }
   if (mode !== null && MODES.includes(mode)) {
-    const oppositeHost = new URL(PRODIGI_BASE_URLS[getOppositeMode(mode)]).hostname.toLowerCase();
-    if (hostname === oppositeHost) {
+    const oppositeV4Sandbox = 'api.sandbox.prodigi.com';
+    const oppositeV4Live = 'api.prodigi.com';
+    if (mode === 'test' && hostname === oppositeV4Live && parsed.pathname.startsWith('/v4')) {
       throw new ConfigurationError(
-        `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeHost}"`
+        `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeV4Live}"`
+      );
+    }
+    if (mode === 'live' && hostname === oppositeV4Sandbox) {
+      throw new ConfigurationError(
+        `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeV4Sandbox}"`
       );
     }
   }
@@ -66,7 +115,7 @@ function resolveProdigiBaseUrl(mode, overrideUrl = null) {
   if (overrideUrl !== null && overrideUrl !== undefined && String(overrideUrl).trim() !== '') {
     return validateOverrideUrl(overrideUrl, { mode });
   }
-  return PRODIGI_BASE_URLS[mode];
+  return PRODIGI_V5_BASE_URL;
 }
 
 function redactSecret(text, secret) {
@@ -108,12 +157,10 @@ async function readResponseWithCap(response, maxBytes) {
 }
 
 /**
- * Thin native-`fetch` Prodigi v4 HTTP client.
- * - Pins `mode === 'test'` to `https://api.sandbox.prodigi.com/v4.0`
- * - Pins `mode === 'live'` to `https://api.prodigi.com/v4.0`
- * - Rejects redirects (`redirect: 'manual'`)
- * - Enforces bounded timeout and response size
- * - Never logs or interpolates `apiKey` into errors
+ * Thin native-`fetch` Prodigi v5 HTTP client.
+ * - Uses `https://api.prodigi.com/v5` for both sandbox and live (`sandbox_` vs `live_` key prefix).
+ * - Rejects redirects (`redirect: 'manual'`), enforces bounded timeout covering both
+ *   headers and body read, enforces 2 MiB response cap, and redacts API keys before slicing.
  *
  * @param {{
  *   mode: 'test'|'live',
@@ -144,7 +191,7 @@ function createProdigiClient({
   const boundedMaxBytes = Math.max(1024, Math.min(10 * 1024 * 1024, Number(maxResponseBytes) || DEFAULT_MAX_RESPONSE_BYTES));
   const cleanApiKey = apiKey.trim();
 
-  async function request(method, apiPath, { query = null, body = null } = {}) {
+  async function request(method, apiPath, { query = null, body = null, headers: extraHeaders = {} } = {}) {
     const normalizedPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
     const url = new URL(`${baseUrl}${normalizedPath}`);
     if (query && typeof query === 'object') {
@@ -157,7 +204,8 @@ function createProdigiClient({
 
     const headers = {
       accept: 'application/json',
-      'x-api-key': cleanApiKey
+      'x-api-key': cleanApiKey,
+      ...extraHeaders
     };
     let encodedBody;
     if (body !== null && body !== undefined) {
@@ -234,36 +282,41 @@ function createProdigiClient({
   return {
     baseUrl,
     mode,
-    listOrders({ top, merchantReference } = {}) {
-      return request('GET', '/Orders', {
+    listOrders({ limit, merchantReference, status } = {}) {
+      return request('GET', '/orders', {
         query: {
-          top,
-          merchantReference
+          limit,
+          merchantReference,
+          status
         }
       });
     },
     getOrderById(orderId) {
-      return request('GET', `/Orders/${encodeURIComponent(orderId)}`);
+      return request('GET', `/orders/${encodeURIComponent(orderId)}`);
     },
-    createQuote(payload) {
-      return request('POST', '/Quotes', { body: payload });
+    createOrderQuote(payload) {
+      return request('POST', '/quotes/order', { body: payload });
     },
-    createOrder(payload) {
-      return request('POST', '/Orders', { body: payload });
+    createOrder(payload, { idempotencyKey } = {}) {
+      const headers = idempotencyKey ? { 'idempotency-key': idempotencyKey } : {};
+      return request('POST', '/orders', { body: payload, headers });
     },
     cancelOrder(orderId) {
-      return request('POST', `/Orders/${encodeURIComponent(orderId)}/actions/cancel`);
+      return request('POST', `/orders/${encodeURIComponent(orderId)}:cancel`, { body: {} });
     }
   };
 }
 
 module.exports = {
+  PRODIGI_V5_BASE_URL,
   PRODIGI_BASE_URLS,
+  PRODIGI_KEY_PREFIXES,
   PRODIGI_ENV_LABELS,
   LOOPBACK_HOSTS,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_RESPONSE_BYTES,
   getOppositeMode,
+  assertProdigiV5KeyPrefix,
   validateOverrideUrl,
   resolveProdigiBaseUrl,
   redactSecret,

@@ -62,7 +62,7 @@ async function getEphemeralPort() {
 }
 
 async function main() {
-  const sandboxKey = `conf-sandbox-${crypto.randomBytes(12).toString('hex')}`;
+  const sandboxKey = `sandbox_conf_${crypto.randomBytes(12).toString('hex')}`;
   const outboundSecret = crypto.randomBytes(32).toString('base64url');
   const webhookSecret = crypto.randomBytes(32).toString('base64url');
 

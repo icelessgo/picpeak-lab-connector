@@ -25,8 +25,8 @@ const { createMockProdigiServer } = require('../mocks/mockProdigiServer');
 
 const OUTBOUND_SECRET = 'outbound-secret-0123456789abcdef';
 const WEBHOOK_SECRET = 'webhook-secret-fedcba9876543210';
-const SANDBOX_KEY = 'sandbox-api-key-alpha';
-const LIVE_KEY = 'live-api-key-omega';
+const SANDBOX_KEY = 'sandbox_api-key-alpha';
+const LIVE_KEY = 'live_api-key-omega';
 
 function sendRequest(baseUrl, method, pathname, { body = null, headers = {}, secret = OUTBOUND_SECRET } = {}) {
   return new Promise((resolve, reject) => {
@@ -179,10 +179,10 @@ test('full v1 lifecycle against mockProdigiServer (capabilities, quotes, submit,
     const quote = await sendRequest(baseUrl, 'POST', '/v1/quotes', { body: makeQuoteReq() });
     assert.equal(quote.statusCode, 200);
     const validQuote = validateQuoteResponse(quote.json);
-    assert.equal(validQuote.itemsTotalMinor, 900); // 2 * 4.50
+    assert.equal(validQuote.itemsTotalMinor, 600); // 2 * 3.00
     assert.equal(validQuote.shippingMinor, 425);
-    assert.equal(validQuote.taxMinor, 305); // 23% of 13.25 = 3.0475 -> 3.05
-    assert.equal(validQuote.totalMinor, 1630);
+    assert.equal(validQuote.taxMinor, 236); // 23% of 10.25 = 2.3575 -> 2.36
+    assert.equal(validQuote.totalMinor, 1261);
     assert.equal(validQuote.isEstimate, false);
 
     // 3. Quote error mapping (unknown SKU & invalid country)
@@ -353,16 +353,14 @@ test('multi-shipment tracking, insecure trackingUrl omission, and cancel refused
   });
 });
 
-test('verifyModeAndAuth detects opposite-environment key mismatch and invalid keys', async () => {
+test('verifyModeAndAuth rejects swapped sandbox_/live_ key prefixes and invalid keys', async () => {
   const sandboxMock = createMockProdigiServer({ environment: 'sandbox', apiKey: SANDBOX_KEY });
-  const liveMock = createMockProdigiServer({ environment: 'live', apiKey: LIVE_KEY });
   const sandbox = await sandboxMock.start();
-  const live = await liveMock.start();
 
   try {
-    const adapter = createProdigiAdapter({ oppositeBaseUrlOverride: live.baseUrl });
+    const adapter = createProdigiAdapter();
 
-    // Valid sandbox key under test mode succeeds.
+    // Valid sandbox_ key under test mode succeeds.
     const ok = await adapter.verifyModeAndAuth({
       mode: 'test',
       apiKey: SANDBOX_KEY,
@@ -370,7 +368,7 @@ test('verifyModeAndAuth detects opposite-environment key mismatch and invalid ke
     });
     assert.equal(ok.ok, true);
 
-    // Live key under LAB_MODE=test aborts with MODE_MISMATCH without leaking key.
+    // live_ key under LAB_MODE=test aborts immediately with MODE_MISMATCH without leaking key.
     await assert.rejects(
       () => adapter.verifyModeAndAuth({
         mode: 'test',
@@ -385,17 +383,17 @@ test('verifyModeAndAuth detects opposite-environment key mismatch and invalid ke
         !err.message.includes(LIVE_KEY)
     );
 
-    // Bogus key rejected by both environments raises INVALID_API_KEY.
+    // Bogus sandbox_-prefixed key rejected by server raises INVALID_API_KEY.
     await assert.rejects(
       () => adapter.verifyModeAndAuth({
         mode: 'test',
-        apiKey: 'completely-invalid-key',
+        apiKey: 'sandbox_completely_invalid_key',
         apiBaseUrlOverride: sandbox.baseUrl
       }),
       (err) =>
         err instanceof UnauthorizedError &&
         err.code === 'INVALID_API_KEY' &&
-        !err.message.includes('completely-invalid-key')
+        !err.message.includes('completely_invalid_key')
     );
 
     // SKIP_STARTUP_PROBE=true bypasses probe cleanly.
@@ -407,7 +405,6 @@ test('verifyModeAndAuth detects opposite-environment key mismatch and invalid ke
     assert.deepEqual(skipped, { skipped: true });
   } finally {
     await sandbox.close();
-    await live.close();
   }
 });
 
@@ -452,8 +449,7 @@ test('getSubmission returns null (404) when Prodigi returns a non-matching merch
   const wrongRefAdapter = createProdigiAdapter({
     fetchImpl: async () => new Response(
       JSON.stringify({
-        outcome: 'Ok',
-        orders: [{ id: 'ord_wrong', merchantReference: crypto.randomUUID(), items: [] }]
+        data: [{ id: 'ord_wrong', merchantReference: crypto.randomUUID(), items: [] }]
       }),
       { status: 200, headers: { 'content-type': 'application/json' } }
     )

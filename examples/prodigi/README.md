@@ -1,6 +1,6 @@
 # Prodigi Bundle (`examples/prodigi/`)
 
-Drop-in Tier 1 DIY setup for **Prodigi v4** (`test` sandbox and `live` production).
+Drop-in Tier 1 DIY setup for **Prodigi v5** (`https://api.prodigi.com/v5`, using `sandbox_...` keys in `test` mode and `live_...` keys in `live` mode).
 
 > `examples/prodigi/` is the template pattern for future lab bundles (e.g. `examples/whcc/`).
 
@@ -14,7 +14,7 @@ Drop-in Tier 1 DIY setup for **Prodigi v4** (`test` sandbox and `live` productio
      -e LAB_PROVIDER=prodigi \
      -e LAB_MODE=test \
      -e PRODIGI_API_KEY=<your-prodigi-sandbox-key> \
-     ghcr.io/icelessgo/picpeak-lab-connector:v0.3.0 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.4.0 --init
 
    # Or locally with Node 22+
    LAB_PROVIDER=prodigi LAB_MODE=test PRODIGI_API_KEY=<your-prodigi-sandbox-key> node ../../bin/cli.js --init
@@ -38,7 +38,7 @@ Drop-in Tier 1 DIY setup for **Prodigi v4** (`test` sandbox and `live` productio
 
 4. **Import starter SKU mappings**:
 
-   Use [`../../presets/prodigi-eu-standard.v1.json`](../../presets/prodigi-eu-standard.v1.json) (verified against Prodigi's v4 sandbox catalog — `GLOBAL-PAP-*` and `GLOBAL-FAP-12X18` take `{ "printArea": "default" }` with paper finish baked into each SKU). Run **Quote** in PicPeak before placing your first test order.
+   Use [`../../presets/prodigi-eu-standard.v1.json`](../../presets/prodigi-eu-standard.v1.json) (verified against Prodigi's v4 & v5 sandbox APIs — `GLOBAL-PAP-*` and `GLOBAL-FAP-12X18` take `{ "printArea": "default" }` with paper finish baked into each SKU). Run **Quote** in PicPeak before placing your first test order.
 
 ## Optional Push Updates
 

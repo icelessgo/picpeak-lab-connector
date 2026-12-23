@@ -27,7 +27,7 @@ const { createMockProdigiServer } = require('../mocks/mockProdigiServer');
 
 const OUTBOUND_SECRET = 'outbound-secret-0123456789abcdef';
 const WEBHOOK_SECRET = 'webhook-secret-fedcba9876543210';
-const SANDBOX_KEY = 'sandbox-prodigi-key-m3';
+const SANDBOX_KEY = 'sandbox_prodigi_key_m3';
 const LAB_WEBHOOK_TOKEN = 'lab_wh_token_0123456789abcdef';
 const CONNECTION_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -297,7 +297,7 @@ test('ARTWORK_MODE=direct passes PicPeak URL through; ARTWORK_MODE=proxy streams
       secret: OUTBOUND_SECRET
     });
     assert.equal(directSub.statusCode, 201);
-    const directOrderReq = prodigiMock.requests.find((r) => r.method === 'POST' && r.pathname === '/v4.0/Orders');
+    const directOrderReq = prodigiMock.requests.find((r) => r.method === 'POST' && r.pathname === '/v5/orders');
     assert.equal(directOrderReq.body.items[0].assets[0].url, sourceArtUrl);
     assert.equal(artworkMock.requests.length, 0);
     await new Promise((resolve) => directServer.close(resolve));
@@ -330,7 +330,7 @@ test('ARTWORK_MODE=direct passes PicPeak URL through; ARTWORK_MODE=proxy streams
     });
     assert.equal(proxySub.statusCode, 201);
 
-    const proxyOrderReq = prodigiMock.requests.find((r) => r.method === 'POST' && r.pathname === '/v4.0/Orders');
+    const proxyOrderReq = prodigiMock.requests.find((r) => r.method === 'POST' && r.pathname === '/v5/orders');
     const handedToProdigi = proxyOrderReq.body.items[0].assets[0].url;
     assert.ok(handedToProdigi.startsWith(`${publicBaseUrl}/artwork-proxy/`));
     const grantPath = new URL(handedToProdigi).pathname;
@@ -464,7 +464,7 @@ test('inbound Prodigi webhook enforces token auth, zero-trust re-fetch, HMAC rel
     assert.equal(webhookSink.received.length, 1);
     assert.equal(webhookSink.received[0].envelope.eventId, 'ce-evt-0001');
     assert.equal(webhookSink.received[0].envelope.type, 'submission.accepted');
-    assert.equal(webhookSink.received[0].envelope.rawProviderStatus, 'InProgress');
+    assert.equal(webhookSink.received[0].envelope.rawProviderStatus, 'in_progress');
 
     // 3. Duplicate CloudEvent delivery is handled safely.
     const dupRes = await sendHttp(baseUrl, 'POST', `/webhooks/prodigi/${LAB_WEBHOOK_TOKEN}`, {

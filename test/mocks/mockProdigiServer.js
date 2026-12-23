@@ -3,7 +3,8 @@
 const http = require('node:http');
 
 const DEFAULT_KNOWN_SKUS = Object.freeze({
-  'GLOBAL-PAP-4X6': 4.5,
+  'GLOBAL-PAP-4X6': 3.0,
+  'GLOBAL-PAP-5X7': 4.5,
   'GLOBAL-PAP-8X10': 9.25,
   'GLOBAL-FAP-12X18': 18.75,
   'PRINT-10X15-LUSTRE': 4.5
@@ -36,19 +37,12 @@ function formatAmount(value) {
 }
 
 /**
- * Deterministic mock Prodigi v4 HTTP server for unit/integration/conformance tests.
- *
- * @param {{
- *   environment?: 'sandbox'|'live',
- *   apiKey?: string,
- *   knownSkus?: Record<string, number>,
- *   supportedCountries?: string[],
- *   scenario?: string
- * }} [options]
+ * Deterministic mock Prodigi API v5 HTTP server for unit/integration/conformance tests.
+ * Models `/v5/quotes/order`, `/v5/orders`, `/v5/orders/{id}`, and `/v5/orders/{id}:cancel`.
  */
 function createMockProdigiServer(options = {}) {
   const environment = options.environment || 'sandbox';
-  const expectedApiKey = options.apiKey || (environment === 'live' ? 'live-key-secret' : 'sandbox-key-secret');
+  const expectedApiKey = options.apiKey || (environment === 'live' ? 'live_mock_key' : 'sandbox_mock_key');
   const knownSkus = new Map(Object.entries(options.knownSkus || DEFAULT_KNOWN_SKUS));
   const supportedCountries = new Set(options.supportedCountries || DEFAULT_SUPPORTED_COUNTRIES);
 
@@ -77,18 +71,20 @@ function createMockProdigiServer(options = {}) {
 
   function buildOrderFromCreate(body) {
     orderCounter += 1;
-    const orderId = `ord_mock_${environment}_${String(orderCounter).padStart(4, '0')}`;
-    const nowIso = '2026-12-23T12:00:00.123456Z';
+    const orderId = `ord_v5_${environment}_${String(orderCounter).padStart(4, '0')}`;
+    const nowIso = '2026-12-23T14:40:00.123456Z';
 
     const items = (body.items || []).map((item, idx) => {
       itemCounter += 1;
+      const sku = item.catalogueVariantId || item.sku;
       return {
-        id: `itm_mock_${itemCounter}`,
+        id: `itm_v5_${itemCounter}`,
         merchantReference: item.merchantReference !== undefined ? String(item.merchantReference) : String(idx),
-        sku: item.sku,
-        copies: item.copies || 1,
+        sku,
+        catalogueVariantId: sku,
+        quantity: item.quantity || item.copies || 1,
         sizing: item.sizing || 'fillPrintArea',
-        status: scenario === 'awaiting_assets' ? 'AwaitingAssets' : 'InProgress',
+        status: scenario === 'awaiting_assets' ? 'pending' : 'in_production',
         assets: item.assets || []
       };
     });
@@ -100,7 +96,7 @@ function createMockProdigiServer(options = {}) {
     const isCancelUnavailable = scenario === 'cancel_unavailable';
 
     const shipments = [];
-    let stage = 'InProgress';
+    let status = isAwaiting ? 'pending_submission' : 'in_progress';
     if (isMultiShip && items.length >= 1) {
       shipments.push({
         id: `shp_${orderCounter}_1`,
@@ -113,13 +109,13 @@ function createMockProdigiServer(options = {}) {
         },
         dispatchDate: '2026-12-23T14:00:00Z',
         status: 'Shipped',
-        items: [{ itemId: items[0].id, quantity: Math.max(1, Math.min(1, items[0].copies)) }]
+        items: [{ itemId: items[0].id, quantity: Math.max(1, Math.min(1, items[0].quantity)) }]
       });
-      if (items.length === 1 && items[0].copies === 1) {
-        stage = 'Complete';
+      if (items.length === 1 && items[0].quantity === 1) {
+        status = 'complete';
       }
     } else if (isAlreadyShipped && items.length >= 1) {
-      stage = 'Complete';
+      status = 'complete';
       shipments.push({
         id: `shp_${orderCounter}_1`,
         carrier: { name: 'DPD', service: 'Tracked' },
@@ -130,7 +126,7 @@ function createMockProdigiServer(options = {}) {
         dispatchDate: '2026-12-23T15:00:00Z',
         deliveredDate: '2026-12-24T10:00:00Z',
         status: 'Delivered',
-        items: items.map((it) => ({ itemId: it.id, quantity: it.copies }))
+        items: items.map((it) => ({ itemId: it.id, quantity: it.quantity }))
       });
     } else if (isInsecureUrl && items.length >= 1) {
       shipments.push({
@@ -142,38 +138,27 @@ function createMockProdigiServer(options = {}) {
         },
         dispatchDate: '2026-12-23T14:00:00Z',
         status: 'Shipped',
-        items: items.map((it) => ({ itemId: it.id, quantity: it.copies }))
+        items: items.map((it) => ({ itemId: it.id, quantity: it.quantity }))
       });
     }
 
-    const order = {
+    const allowedActions = isCancelUnavailable
+      ? ['view']
+      : (isAlreadyShipped ? [] : ['update', 'cancel']);
+
+    return {
       id: orderId,
-      created: nowIso,
-      lastUpdated: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
       merchantReference: body.merchantReference,
       shippingMethod: body.shippingMethod,
       recipient: body.recipient,
-      status: {
-        stage,
-        details: {
-          downloadAssets: isAwaiting ? 'InProgress' : 'Complete',
-          allocateProductionLocation: isAwaiting ? 'NotStarted' : 'Complete',
-          printReadyAssetsPrepared: isAwaiting ? 'NotStarted' : 'Complete',
-          inProduction: isAwaiting ? 'NotStarted' : (stage === 'Complete' ? 'Complete' : 'InProgress'),
-          shipping: shipments.length > 0 ? 'InProgress' : 'NotStarted'
-        },
-        issues: []
-      },
-      actions: {
-        cancel: {
-          isAvailable: isCancelUnavailable || isAlreadyShipped ? 'No' : 'Yes'
-        }
-      },
+      status,
+      allowedActions,
       items,
-      shipments
+      shipments,
+      issues: []
     };
-
-    return order;
   }
 
   async function handleRequest(req, res) {
@@ -184,7 +169,7 @@ function createMockProdigiServer(options = {}) {
       try {
         body = JSON.parse(rawBody);
       } catch {
-        return sendJson(res, 400, { outcome: 'ValidationFailed', message: 'Invalid JSON body' });
+        return sendJson(res, 400, { type: 'invalid_request', message: 'Invalid JSON body' });
       }
     }
 
@@ -194,174 +179,159 @@ function createMockProdigiServer(options = {}) {
       pathname: parsed.pathname,
       search: parsed.search,
       apiKeyPresent: Boolean(apiKeyHeader),
+      idempotencyKey: req.headers['idempotency-key'] || null,
       body
     });
 
     if (apiKeyHeader !== expectedApiKey) {
       return sendJson(res, 401, {
-        outcome: 'Unauthorized',
-        message: 'Invalid API key'
+        type: 'unauthorized',
+        message: 'X-API-Key is not recognised.'
       });
     }
 
     if (scenario === 'server_error') {
       return sendJson(res, 500, {
-        outcome: 'Failure',
+        type: 'internal_error',
         message: `Internal failure echoing ${expectedApiKey}`
       });
     }
 
-    // GET /v4.0/Orders
-    if (req.method === 'GET' && parsed.pathname === '/v4.0/Orders') {
+    // GET /v5/orders
+    if (req.method === 'GET' && parsed.pathname === '/v5/orders') {
       const merchantRef = parsed.searchParams.get('merchantReference');
-      const topRaw = parsed.searchParams.get('top');
-      let orders;
+      const limitRaw = parsed.searchParams.get('limit');
+      let data;
       if (merchantRef) {
         const order = ordersByMerchantRef.get(merchantRef);
-        orders = order ? [order] : [];
+        data = order ? [order] : [];
       } else {
-        orders = Array.from(ordersById.values());
-        if (topRaw !== null) {
-          const top = Math.max(0, Number(topRaw) || 0);
-          orders = orders.slice(0, top);
+        data = Array.from(ordersById.values());
+        if (limitRaw !== null) {
+          data = data.slice(0, Math.max(0, Number(limitRaw) || 0));
         }
       }
-      return sendJson(res, 200, { outcome: 'Ok', orders });
+      return sendJson(res, 200, { data });
     }
 
-    // GET /v4.0/Orders/:id
-    const getOrderMatch = /^\/v4\.0\/Orders\/([^/]+)$/.exec(parsed.pathname);
-    if (req.method === 'GET' && getOrderMatch) {
-      const order = ordersById.get(decodeURIComponent(getOrderMatch[1]));
-      if (!order) {
-        return sendJson(res, 404, { outcome: 'NotFound', message: 'Order not found' });
-      }
-      return sendJson(res, 200, { outcome: 'Ok', order });
-    }
-
-    // POST /v4.0/Orders/:id/actions/cancel
-    const cancelMatch = /^\/v4\.0\/Orders\/([^/]+)\/actions\/cancel$/.exec(parsed.pathname);
+    // POST /v5/orders/:id:cancel
+    const cancelMatch = /^\/v5\/orders\/([^/:]+):cancel$/.exec(parsed.pathname);
     if (req.method === 'POST' && cancelMatch) {
       const order = ordersById.get(decodeURIComponent(cancelMatch[1]));
       if (!order) {
-        return sendJson(res, 404, { outcome: 'NotFound', message: 'Order not found' });
+        return sendJson(res, 404, { type: 'not_found', message: 'Order not found' });
       }
-      if (order.actions.cancel.isAvailable === 'No' || order.status.stage === 'Complete') {
+      if (order.status === 'complete' || (order.allowedActions.length > 0 && !order.allowedActions.includes('cancel'))) {
         return sendJson(res, 409, {
-          outcome: 'NotAvailable',
+          type: 'conflict',
           message: 'Order can no longer be cancelled'
         });
       }
       if (scenario === 'cancel_pending') {
-        order.actions.cancel.isAvailable = 'No';
-        return sendJson(res, 200, {
-          outcome: 'Accepted',
-          order
-        });
+        order.allowedActions = ['view'];
+        order.status = 'cancel_pending';
+        return sendJson(res, 200, { data: order });
       }
-      order.status.stage = 'Cancelled';
-      order.actions.cancel.isAvailable = 'No';
-      return sendJson(res, 200, {
-        outcome: 'Cancelled',
-        order
-      });
+      order.status = 'cancelled';
+      order.allowedActions = [];
+      return sendJson(res, 200, { data: order });
     }
 
-    // POST /v4.0/Quotes
-    if (req.method === 'POST' && parsed.pathname === '/v4.0/Quotes') {
-      if (!supportedCountries.has(body?.destinationCountryCode)) {
+    // GET /v5/orders/:id
+    const getOrderMatch = /^\/v5\/orders\/([^/]+)$/.exec(parsed.pathname);
+    if (req.method === 'GET' && getOrderMatch) {
+      const order = ordersById.get(decodeURIComponent(getOrderMatch[1]));
+      if (!order) {
+        return sendJson(res, 404, { type: 'not_found', message: 'Order not found' });
+      }
+      return sendJson(res, 200, { data: order });
+    }
+
+    // POST /v5/quotes/order
+    if (req.method === 'POST' && parsed.pathname === '/v5/quotes/order') {
+      const country = body?.shippingAddress?.countryCode;
+      if (!supportedCountries.has(country)) {
         return sendJson(res, 400, {
-          outcome: 'ValidationFailed',
-          failures: {
-            destinationCountryCode: [`Unsupported destination country "${body?.destinationCountryCode}"`]
-          }
+          type: 'validation_error',
+          message: 'The quote request is invalid.',
+          issues: [{ code: 'invalid_country', field: 'shippingAddress.countryCode', message: `Unsupported destination country "${country}"`, severity: 'error' }]
         });
       }
       let itemsSum = 0;
       for (const item of body?.items || []) {
-        const unit = knownSkus.get(item.sku);
+        const sku = item.catalogueVariantId || item.sku;
+        const unit = knownSkus.get(sku);
         if (unit === undefined) {
           return sendJson(res, 400, {
-            outcome: 'ValidationFailed',
-            failures: {
-              items: [`Unknown SKU "${item.sku}"`]
-            }
+            type: 'validation_error',
+            message: 'The quote request is invalid.',
+            issues: [{ code: 'invalid_enum_value', field: 'items[0].catalogueVariantId', message: `No product was found for this catalogue variant (${sku}).`, severity: 'error' }]
           });
         }
-        itemsSum += unit * (item.copies || 1);
+        itemsSum += unit * (item.quantity || 1);
       }
       const shipping = body?.shippingMethod === 'Express' ? 9.5 : 4.25;
-      const currency = body?.currencyCode || 'EUR';
-      const costSummary = {
+      const currency = body?.currency || 'EUR';
+      const data = {
         items: { amount: formatAmount(itemsSum), currency },
         shipping: { amount: formatAmount(shipping), currency }
       };
       if (scenario !== 'omit_tax') {
         const tax = Number(((itemsSum + shipping) * 0.23).toFixed(2));
-        costSummary.totalTax = { amount: formatAmount(tax), currency };
-        costSummary.totalCost = { amount: formatAmount(itemsSum + shipping + tax), currency };
+        data.tax = { amount: formatAmount(tax), currency };
+        data.total = { amount: formatAmount(itemsSum + shipping + tax), currency };
       }
-      return sendJson(res, 200, {
-        creationSummary: { outcome: 'Created' },
-        quotes: [
-          {
-            shipmentMethod: body?.shippingMethod || 'Standard',
-            costSummary
-          }
-        ]
-      });
+      data.shippingOptions = [{
+        method: body?.shippingMethod || 'Standard',
+        items: data.items,
+        shipping: data.shipping,
+        ...(data.tax ? { tax: data.tax } : {}),
+        ...(data.total ? { total: data.total } : {})
+      }];
+      return sendJson(res, 200, { data });
     }
 
-    // POST /v4.0/Orders
-    if (req.method === 'POST' && parsed.pathname === '/v4.0/Orders') {
+    // POST /v5/orders
+    if (req.method === 'POST' && parsed.pathname === '/v5/orders') {
       if (scenario === 'validation_failed') {
         return sendJson(res, 400, {
-          outcome: 'ValidationFailed',
-          failures: {
-            items: [`Unknown SKU "${body?.items?.[0]?.sku || ''}"`]
-          }
+          type: 'validation_error',
+          message: 'The order request is invalid.',
+          issues: [{ code: 'invalid_sku', field: 'items[0].catalogueVariantId', message: `Unknown SKU "${body?.items?.[0]?.catalogueVariantId || ''}"`, severity: 'error' }]
         });
       }
       if (!supportedCountries.has(body?.recipient?.address?.countryCode)) {
         return sendJson(res, 400, {
-          outcome: 'ValidationFailed',
-          failures: {
-            'recipient.address.countryCode': ['Unsupported destination country']
-          }
+          type: 'validation_error',
+          message: 'Unsupported destination country',
+          issues: [{ code: 'invalid_country', field: 'recipient.address.countryCode', message: 'Unsupported destination country', severity: 'error' }]
         });
       }
       for (const item of body?.items || []) {
-        if (!knownSkus.has(item.sku)) {
+        const sku = item.catalogueVariantId || item.sku;
+        if (!knownSkus.has(sku)) {
           return sendJson(res, 400, {
-            outcome: 'ValidationFailed',
-            failures: {
-              items: [`Unknown SKU "${item.sku}"`]
-            }
+            type: 'validation_error',
+            message: 'Unknown SKU',
+            issues: [{ code: 'invalid_sku', field: 'items[].catalogueVariantId', message: `Unknown SKU "${sku}"`, severity: 'error' }]
           });
         }
       }
 
-      if (body?.idempotencyKey && ordersByIdempotencyKey.has(body.idempotencyKey)) {
-        const existing = ordersByIdempotencyKey.get(body.idempotencyKey);
-        return sendJson(res, 200, { outcome: 'Idempotent', order: existing });
+      const idemKey = req.headers['idempotency-key'];
+      if (idemKey && ordersByIdempotencyKey.has(idemKey)) {
+        return sendJson(res, 202, { data: ordersByIdempotencyKey.get(idemKey) });
       }
 
       const order = buildOrderFromCreate(body);
       ordersById.set(order.id, order);
-      if (order.merchantReference) {
-        ordersByMerchantRef.set(order.merchantReference, order);
-      }
-      if (body?.idempotencyKey) {
-        ordersByIdempotencyKey.set(body.idempotencyKey, order);
-      }
+      if (order.merchantReference) ordersByMerchantRef.set(order.merchantReference, order);
+      if (idemKey) ordersByIdempotencyKey.set(idemKey, order);
 
-      return sendJson(res, 200, {
-        outcome: scenario === 'awaiting_assets' ? 'CreatedWithIssues' : 'Created',
-        order
-      });
+      return sendJson(res, 202, { data: order });
     }
 
-    return sendJson(res, 404, { outcome: 'NotFound', message: `Unhandled ${req.method} ${parsed.pathname}` });
+    return sendJson(res, 404, { type: 'not_found', message: `Unhandled ${req.method} ${parsed.pathname}` });
   }
 
   return {
@@ -374,13 +344,12 @@ function createMockProdigiServer(options = {}) {
     async start() {
       server = http.createServer((req, res) => {
         handleRequest(req, res).catch((err) => {
-          sendJson(res, 500, { outcome: 'Failure', message: err?.message || 'mock error' });
+          sendJson(res, 500, { type: 'internal_error', message: err?.message || 'mock error' });
         });
       });
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-      const addr = server.address();
       return {
-        baseUrl: `http://127.0.0.1:${addr.port}/v4.0`,
+        baseUrl: `http://127.0.0.1:${server.address().port}/v5`,
         close: () => new Promise((resolve) => server.close(resolve))
       };
     }

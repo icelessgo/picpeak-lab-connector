@@ -7,7 +7,7 @@ const { whccAdapter } = require('./whcc');
 
 /**
  * Default adapter registry.
- * - `prodigi`: Prodigi v4 adapter.
+ * - `prodigi`: Prodigi v5 adapter.
  * - `whcc`: WHCC adapter.
  */
 function createDefaultAdapters() {

@@ -51,13 +51,11 @@ test('bin/cli.js --init prints connector .env, PicPeak env vars, and UI copy-pas
 });
 
 test('runInit runs read-only Prodigi mode/key verification probe when key and mode are provided', async () => {
-  const sandboxMock = createMockProdigiServer({ environment: 'sandbox', apiKey: 'sbx-key-123' });
-  const liveMock = createMockProdigiServer({ environment: 'live', apiKey: 'live-key-456' });
+  const sandboxMock = createMockProdigiServer({ environment: 'sandbox', apiKey: 'sandbox_key_123' });
   const sandbox = await sandboxMock.start();
-  const live = await liveMock.start();
 
   try {
-    const adapter = createProdigiAdapter({ oppositeBaseUrlOverride: live.baseUrl });
+    const adapter = createProdigiAdapter();
     const registry = createAdapterRegistry({ prodigi: adapter, whcc: whccAdapter });
     let printed = '';
 
@@ -65,7 +63,7 @@ test('runInit runs read-only Prodigi mode/key verification probe when key and mo
       env: {
         LAB_PROVIDER: 'prodigi',
         LAB_MODE: 'test',
-        PRODIGI_API_KEY: 'sbx-key-123',
+        PRODIGI_API_KEY: 'sandbox_key_123',
         API_BASE_URL_OVERRIDE: sandbox.baseUrl
       },
       adapterRegistry: registry,
@@ -74,7 +72,7 @@ test('runInit runs read-only Prodigi mode/key verification probe when key and mo
     assert.match(ok.probeStatus, /verified/i);
     assert.match(printed, /Provider probe: verified/);
     assert.match(printed, /PRODIGI_API_KEY=<YOUR_VERIFIED_PRODIGI_API_KEY>/);
-    assert.equal(printed.includes('sbx-key-123'), false);
+    assert.equal(printed.includes('sandbox_key_123'), false);
 
     // Invalid LAB_PROVIDER and LAB_MODE fail even when no probe runs.
     await assert.rejects(
@@ -91,7 +89,7 @@ test('runInit runs read-only Prodigi mode/key verification probe when key and mo
         env: {
           LAB_PROVIDER: 'prodigi',
           LAB_MODE: 'test',
-          PRODIGI_API_KEY: 'live-key-456',
+          PRODIGI_API_KEY: 'live_key_456',
           API_BASE_URL_OVERRIDE: sandbox.baseUrl
         },
         adapterRegistry: registry,
@@ -101,7 +99,6 @@ test('runInit runs read-only Prodigi mode/key verification probe when key and mo
     );
   } finally {
     await sandbox.close();
-    await live.close();
   }
 });
 

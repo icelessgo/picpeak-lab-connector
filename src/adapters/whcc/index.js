@@ -229,7 +229,7 @@ function createWhccAdapter(options = {}) {
         contractVersion: CONTRACT_VERSION,
         mode: tenantConfig.mode,
         providerLabel: 'WHCC',
-        connectorVersion: '0.3.0',
+        connectorVersion: '0.4.0',
         capabilities: {
           quote: true,
           cancel: true,

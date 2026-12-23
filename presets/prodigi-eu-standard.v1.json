@@ -1,5 +1,5 @@
 {
-  "$comment": "Starter EU/Global Prodigi v4 SKU preset aligned with print-lab-connector/v1 (strict 1:1 externalProductCode, no SKU_ALIAS_MAP). Verified against Prodigi v4 sandbox catalog (GET /v4.0/Products/{sku}) on 2026-12-23: paper finish is baked into each SKU, so externalOptions only sets printArea=default (sending finish triggers UnexpectedAttributes).",
+  "$comment": "Starter EU/Global Prodigi SKU preset aligned with print-lab-connector/v1 (strict 1:1 externalProductCode, no SKU_ALIAS_MAP). Verified against both Prodigi v4 sandbox catalog (GET /v4.0/Products/{sku}) and Prodigi v5 live sandbox (https://api.prodigi.com/v5, sandbox_ key prefix) on 2026-12-23: paper finish is baked into each SKU, so externalOptions only sets printArea=default (sending finish triggers UnexpectedAttributes).",
   "presetVersion": "1.0",
   "contractVersion": "1.0",
   "provider": "prodigi",

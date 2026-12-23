@@ -18,12 +18,11 @@ const { assertAdapterInterface } = require('../base');
 const { buildWebhookEnvelope } = require('../../core/webhookRelay');
 const {
   PRODIGI_BASE_URLS,
-  PRODIGI_ENV_LABELS,
-  getOppositeMode,
-  resolveProdigiBaseUrl,
+  assertProdigiV5KeyPrefix,
   createProdigiClient
 } = require('./client');
 const {
+  normalizeProdigiIdempotencyKey,
   mapQuoteRequestToProdigi,
   mapProdigiQuoteResponseToV1,
   mapSubmissionRequestToProdigi,
@@ -37,14 +36,15 @@ const PRODIGI_FORMATS = Object.freeze(['jpeg', 'png']);
 const PRODIGI_COLOUR_SPACES = Object.freeze(['srgb']);
 
 /**
- * Creates a Prodigi v4 adapter implementing `AdapterInterface`.
+ * Creates a Prodigi API v5 adapter implementing `AdapterInterface`.
  * Never reads `process.env`; all configuration arrives via `tenantConfig`.
+ *
+ * Verified live against `https://api.prodigi.com/v5` (`sandbox_` key prefix).
  *
  * @param {{
  *   fetchImpl?: typeof globalThis.fetch,
  *   timeoutMs?: number,
  *   maxResponseBytes?: number,
- *   oppositeBaseUrlOverride?: string|null,
  *   now?: () => number
  * }} [options]
  */
@@ -81,10 +81,7 @@ function createProdigiAdapter(options = {}) {
       });
       throw new ConnectorError(mapped.message, 502, mapped.code);
     }
-    const orders = Array.isArray(res.json?.orders) ? res.json.orders : [];
-    if (orders.length === 0) {
-      return null;
-    }
+    const orders = Array.isArray(res.json?.data) ? res.json.data : [];
     const exact = orders.find((o) => o && o.merchantReference === submissionId);
     return exact || null;
   }
@@ -93,49 +90,20 @@ function createProdigiAdapter(options = {}) {
     provider: 'prodigi',
 
     /**
-     * Read-only probe verifying `tenantConfig.apiKey` belongs to `tenantConfig.mode`.
-     * On 401/403, probes the opposite Prodigi environment so a live key configured
-     * under `LAB_MODE=test` (or vice versa) aborts startup with `MODE_MISMATCH`.
+     * Mode-and-auth probe for Prodigi v5:
+     * 1) Validates key prefix (`sandbox_` vs `live_`) strictly matches `tenantConfig.mode`
+     *    before hitting the network (throws `ModeMismatchError` immediately on swapped keys).
+     * 2) Performs read-only `GET /v5/orders?limit=1` to confirm the key is active.
      */
-    async verifyModeAndAuth(tenantConfig, probeOptions = {}) {
+    async verifyModeAndAuth(tenantConfig) {
+      assertProdigiV5KeyPrefix(tenantConfig.mode, tenantConfig.apiKey);
+
       const client = buildClient(tenantConfig);
-      const res = await client.listOrders({ top: 1 });
+      const res = await client.listOrders({ limit: 1 });
       if (res.ok) {
         return { ok: true, mode: tenantConfig.mode, baseUrl: client.baseUrl };
       }
-
       if (res.status === 401 || res.status === 403) {
-        const oppositeMode = getOppositeMode(tenantConfig.mode);
-        const oppositeOverride =
-          probeOptions.oppositeBaseUrl ?? options.oppositeBaseUrlOverride ?? null;
-
-        // Avoid hitting real Prodigi endpoints when testing against a local mock override
-        // unless an explicit opposite mock URL was supplied.
-        const shouldProbeOpposite = !tenantConfig.apiBaseUrlOverride || Boolean(oppositeOverride);
-        if (shouldProbeOpposite) {
-          const oppositeUrl = resolveProdigiBaseUrl(oppositeMode, oppositeOverride);
-          const oppositeClient = buildClient(
-            { ...tenantConfig, mode: oppositeMode },
-            oppositeUrl
-          );
-          try {
-            const oppositeRes = await oppositeClient.listOrders({ top: 1 });
-            if (oppositeRes.ok) {
-              const host = new URL(oppositeUrl).host;
-              const label = PRODIGI_ENV_LABELS[oppositeMode];
-              throw new ModeMismatchError(
-                `FATAL: LAB_MODE=${tenantConfig.mode} was configured, but PRODIGI_API_KEY authenticated against Prodigi ${label} (${host}). Refusing to start.`,
-                { expectedMode: tenantConfig.mode, authenticatedMode: oppositeMode }
-              );
-            }
-          } catch (err) {
-            if (err instanceof ModeMismatchError) {
-              throw err;
-            }
-            // Fall through to INVALID_API_KEY if opposite probe cannot confirm key belongs there.
-          }
-        }
-
         throw new UnauthorizedError(
           `Invalid PRODIGI_API_KEY for LAB_MODE=${tenantConfig.mode}`,
           'INVALID_API_KEY'
@@ -148,7 +116,7 @@ function createProdigiAdapter(options = {}) {
         apiKey: tenantConfig.apiKey
       });
       throw new ConnectorError(
-        `Prodigi startup probe failed (HTTP ${res.status}): ${mapped.message}`,
+        `Prodigi v5 startup probe failed (HTTP ${res.status}): ${mapped.message}`,
         502,
         mapped.code
       );
@@ -159,7 +127,7 @@ function createProdigiAdapter(options = {}) {
         contractVersion: CONTRACT_VERSION,
         mode: tenantConfig.mode,
         providerLabel: 'Prodigi',
-        connectorVersion: '0.2.0',
+        connectorVersion: '0.4.0',
         capabilities: {
           quote: true,
           cancel: true,
@@ -176,8 +144,7 @@ function createProdigiAdapter(options = {}) {
 
     async createQuote(tenantConfig, quoteReq) {
       const client = buildClient(tenantConfig);
-      const prodigiPayload = mapQuoteRequestToProdigi(quoteReq);
-      const res = await client.createQuote(prodigiPayload);
+      const res = await client.createOrderQuote(mapQuoteRequestToProdigi(quoteReq));
 
       if (res.status === 401 || res.status === 403) {
         throw new UnauthorizedError(
@@ -210,11 +177,13 @@ function createProdigiAdapter(options = {}) {
 
     async createSubmission(tenantConfig, submissionReq, ctx = {}) {
       const client = buildClient(tenantConfig);
-      const prodigiPayload = mapSubmissionRequestToProdigi(submissionReq, {
-        idempotencyKey: ctx.idempotencyKey,
+      const payload = mapSubmissionRequestToProdigi(submissionReq, {
         resolvedArtwork: ctx.resolvedArtwork || null
       });
-      const res = await client.createOrder(prodigiPayload);
+      const idempotencyKey = ctx.idempotencyKey
+        ? normalizeProdigiIdempotencyKey(ctx.idempotencyKey)
+        : undefined;
+      const res = await client.createOrder(payload, { idempotencyKey });
 
       if (res.status === 401 || res.status === 403) {
         throw new UnauthorizedError(
@@ -223,7 +192,6 @@ function createProdigiAdapter(options = {}) {
         );
       }
 
-      // Deterministic Prodigi validation errors become 422 SubmissionResponse { status: 'rejected' }.
       if (res.status === 400 || res.status === 422) {
         const mapped = mapProdigiError(res.status, res.json, {
           fallbackCode: 'SUBMISSION_REJECTED',
@@ -250,11 +218,11 @@ function createProdigiAdapter(options = {}) {
         throw new ConnectorError(mapped.message, 502, mapped.code);
       }
 
-      const order = res.json?.order || res.json;
+      const order = res.json?.data || res.json;
       return mapProdigiOrderToSubmissionResponse(order, {
         mode: tenantConfig.mode,
         submissionId: submissionReq.submissionId,
-        outcome: res.json?.outcome || null
+        apiKey: tenantConfig.apiKey
       });
     },
 
@@ -267,7 +235,8 @@ function createProdigiAdapter(options = {}) {
       return mapProdigiOrderToSubmissionStatusResponse(order, {
         mode: tenantConfig.mode,
         submissionId,
-        nowIso: new Date(nowFn()).toISOString()
+        nowIso: new Date(nowFn()).toISOString(),
+        apiKey: tenantConfig.apiKey
       });
     },
 
@@ -278,8 +247,8 @@ function createProdigiAdapter(options = {}) {
         throw new NotFoundError(`Submission "${submissionId}" was not found`);
       }
 
-      const stageLower = String(order.status?.stage || '').toLowerCase();
-      if (stageLower === 'cancelled') {
+      const statusLower = String(order.status || '').toLowerCase();
+      if (statusLower === 'cancelled' || statusLower === 'canceled') {
         return {
           contractVersion: CONTRACT_VERSION,
           mode: tenantConfig.mode,
@@ -289,11 +258,13 @@ function createProdigiAdapter(options = {}) {
         };
       }
 
-      const cancelAvailability = String(order.actions?.cancel?.isAvailable || '').toLowerCase();
+      const allowed = Array.isArray(order.allowedActions) ? order.allowedActions : null;
       const hasShipments = Array.isArray(order.shipments) && order.shipments.length > 0;
-      if (cancelAvailability === 'no' || stageLower === 'complete' || hasShipments) {
+      const explicitlyBlocked = allowed !== null && allowed.length > 0 && !allowed.includes('cancel');
+
+      if (explicitlyBlocked || statusLower === 'complete' || statusLower === 'shipped' || hasShipments) {
         const reason =
-          stageLower === 'complete' || hasShipments
+          statusLower === 'complete' || statusLower === 'shipped' || hasShipments
             ? 'Order has already shipped or completed production'
             : 'Cancellation is no longer available for this Prodigi order';
         return {
@@ -337,11 +308,10 @@ function createProdigiAdapter(options = {}) {
         throw new ConnectorError(mapped.message, 502, mapped.code);
       }
 
-      const updatedOrder = res.json?.order || null;
-      const updatedStage = String(updatedOrder?.status?.stage || '').toLowerCase();
-      const outcomeLower = String(res.json?.outcome || '').toLowerCase();
+      const updatedOrder = res.json?.data || null;
+      const updatedStatus = String(updatedOrder?.status || '').toLowerCase();
       const status =
-        updatedStage === 'cancelled' || outcomeLower === 'cancelled' || outcomeLower === 'canceled'
+        updatedStatus === 'cancelled' || updatedStatus === 'canceled'
           ? 'cancelled'
           : 'cancel_pending';
 
@@ -355,10 +325,10 @@ function createProdigiAdapter(options = {}) {
     },
 
     /**
-     * Zero-trust Prodigi CloudEvents webhook verification:
-     * Ignores status fields inside the inbound webhook body, extracts the order ID
-     * (`subject`), fetches the authoritative order via `GET /v4.0/Orders/{orderId}`
-     * with `X-API-Key`, verifies `merchantReference` is a PicPeak submission UUID,
+     * Zero-trust Prodigi v5 inbound webhook verification:
+     * Ignores status fields inside the inbound event body, extracts the order ID
+     * (`subject` / `data.order.id` / `orderId`), fetches authoritative state via
+     * `GET /v5/orders/{orderId}`, validates `merchantReference` is a PicPeak UUID,
      * and returns strict `WebhookEventEnvelope[]`.
      */
     async parseAndVerifyInboundWebhook(tenantConfig, { rawBody }) {
@@ -380,7 +350,9 @@ function createProdigiAdapter(options = {}) {
 
       const orderId =
         (typeof event.subject === 'string' && event.subject.trim()) ||
+        (typeof event.orderId === 'string' && event.orderId.trim()) ||
         (typeof event.data?.order?.id === 'string' && event.data.order.id.trim()) ||
+        (typeof event.data?.id === 'string' && event.data.id.trim()) ||
         null;
       if (!orderId) {
         throw new ValidationError('Inbound Prodigi webhook missing order identifier (subject)');
@@ -406,17 +378,17 @@ function createProdigiAdapter(options = {}) {
         throw new ConnectorError(mapped.message, 502, mapped.code);
       }
 
-      const order = res.json?.order || res.json;
+      const order = res.json?.data || res.json;
       const merchantReference = order?.merchantReference;
       if (typeof merchantReference !== 'string' || !UUID_RE.test(merchantReference)) {
-        // Ignore unrelated orders on the same Prodigi account.
         return [];
       }
 
       const statusResponse = mapProdigiOrderToSubmissionStatusResponse(order, {
         mode: tenantConfig.mode,
         submissionId: merchantReference,
-        nowIso: new Date(nowFn()).toISOString()
+        nowIso: new Date(nowFn()).toISOString(),
+        apiKey: tenantConfig.apiKey
       });
 
       const eventId = typeof event.id === 'string' && event.id.trim()
@@ -441,7 +413,7 @@ function createProdigiAdapter(options = {}) {
 }
 
 /**
- * Fetches recent Prodigi orders for the optional NAT-friendly status poller.
+ * Fetches recent Prodigi v5 orders for the optional NAT-friendly status poller.
  * Only returns orders whose `merchantReference` is a valid PicPeak submission UUID.
  */
 async function listProdigiSubmissionStatuses(tenantConfig, options = {}) {
@@ -453,16 +425,16 @@ async function listProdigiSubmissionStatuses(tenantConfig, options = {}) {
     maxResponseBytes: options.maxResponseBytes,
     fetchImpl: options.fetchImpl
   });
-  const res = await client.listOrders({ top: options.top ?? 100 });
+  const res = await client.listOrders({ limit: options.limit ?? 100 });
   if (!res.ok) {
     const mapped = mapProdigiError(res.status, res.json, {
       fallbackCode: 'PRODIGI_ERROR',
       fallbackText: res.text,
       apiKey: tenantConfig.apiKey
     });
-    throw new ConnectorError(`Prodigi status poll failed: ${mapped.message}`, 502, mapped.code);
+    throw new ConnectorError(`Prodigi v5 status poll failed: ${mapped.message}`, 502, mapped.code);
   }
-  const orders = Array.isArray(res.json?.orders) ? res.json.orders : [];
+  const orders = Array.isArray(res.json?.data) ? res.json.data : [];
   const nowIso = new Date((options.now || (() => Date.now()))()).toISOString();
   const statuses = [];
   for (const order of orders) {
@@ -473,7 +445,8 @@ async function listProdigiSubmissionStatuses(tenantConfig, options = {}) {
       mapProdigiOrderToSubmissionStatusResponse(order, {
         mode: tenantConfig.mode,
         submissionId: order.merchantReference,
-        nowIso
+        nowIso,
+        apiKey: tenantConfig.apiKey
       })
     );
   }

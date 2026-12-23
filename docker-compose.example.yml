@@ -2,7 +2,7 @@ services:
   picpeak-lab-connector:
     # Build locally (`docker build -t picpeak-lab-connector:v1 .`) or replace with
     # your published multi-arch image (linux/amd64 + linux/arm64 for Raspberry Pi 4).
-    image: ghcr.io/icelessgo/picpeak-lab-connector:v0.3.0
+    image: ghcr.io/icelessgo/picpeak-lab-connector:v0.4.0
     restart: unless-stopped
     read_only: true
     mem_limit: 128m
@@ -14,7 +14,7 @@ services:
       PORT: "8080"
       LAB_PROVIDER: "prodigi"
       LAB_MODE: "test"                         # "test" (sandbox) or "live"
-      PRODIGI_API_KEY: "${PRODIGI_API_KEY}"
+      PRODIGI_API_KEY: "${PRODIGI_API_KEY}"      # Prodigi v5 key: sandbox_... or live_...
       OUTBOUND_SECRET: "${PICPEAK_PRINT_LAB_PRODIGI_TEST_OUTBOUND}"
       WEBHOOK_SECRET: "${PICPEAK_PRINT_LAB_PRODIGI_TEST_WEBHOOK}"
       ARTWORK_MODE: "direct"                   # "direct" or "proxy"
