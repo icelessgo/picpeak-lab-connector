@@ -1,0 +1,41 @@
+services:
+  picpeak-lab-connector:
+    # Build locally (`docker build -t picpeak-lab-connector:v1 ../..`) or replace
+    # with your published multi-arch image (linux/amd64 + linux/arm64 for Pi 4).
+    image: ghcr.io/<owner>/picpeak-lab-connector:v1
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PORT: "8080"
+      LAB_PROVIDER: "prodigi"
+      LAB_MODE: "test"                         # "test" (sandbox) or "live"
+      PRODIGI_API_KEY: "${PRODIGI_API_KEY}"
+      OUTBOUND_SECRET: "${PICPEAK_PRINT_LAB_PRODIGI_TEST_OUTBOUND}"
+      WEBHOOK_SECRET: "${PICPEAK_PRINT_LAB_PRODIGI_TEST_WEBHOOK}"
+      ARTWORK_MODE: "direct"                   # "direct" or "proxy"
+      # Required ONLY for ARTWORK_MODE=proxy with Prodigi, or inbound lab webhooks:
+      # PUBLIC_BASE_URL: "https://lab-connector.yourdomain.com"
+      # LAB_WEBHOOK_TOKEN: "${LAB_WEBHOOK_TOKEN}"
+      # Optional: set after creating the connection in PicPeak (for push updates)
+      PICPEAK_CONNECTION_ID: "${PICPEAK_PRODIGI_CONNECTION_ID:-}"
+      PICPEAK_WEBHOOK_URL: "${PICPEAK_WEBHOOK_URL:-}"
+      POLL_INTERVAL_SECONDS: "0"               # Set e.g. "300" for NAT-friendly polling push
+    # PicPeak network & TLS rules (enforced by PicPeak's connectorClient.js):
+    # - TEST mode over Docker/LAN http://: add
+    #     INTEGRATION_PRIVATE_ORIGINS="http://picpeak-lab-connector:8080"
+    #   to PicPeak's backend environment.
+    # - LIVE mode strictly requires https:// terminated in front of this container
+    #   via Traefik, Caddy, Nginx, or Cloudflare Tunnel (no built-in ACME/TLS).
+    #   If that hostname resolves to a private/LAN IP, also add it to
+    #   INTEGRATION_PRIVATE_ORIGINS on PicPeak.
+    networks:
+      - picpeak-internal
+
+networks:
+  picpeak-internal:
+    external: true

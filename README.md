@@ -27,6 +27,14 @@ Standalone, zero-dependency companion connector service implementing **`print-la
 3. Start the container using [`docker-compose.example.yml`](docker-compose.example.yml) (`read_only: true`, `mem_limit: 128m`).
 4. In PicPeak → **Settings → Print Sales → API Connections**, paste the printed **Base URL**, **Mode**, **Secret Source (`env_ref`)**, and **Secret Prefix**.
 
+## Preconfigured Lab Bundles
+
+Ready-to-copy per-lab Docker Compose bundles live under `examples/`:
+
+- **Prodigi (`v4`)**: [`examples/prodigi/`](examples/prodigi/) (drop-in [`docker-compose.yml`](examples/prodigi/docker-compose.yml) + [quick-start](examples/prodigi/README.md)), paired with verified starter SKU preset [`presets/prodigi-eu-standard.v1.json`](presets/prodigi-eu-standard.v1.json).
+
+`examples/prodigi/` establishes the layout pattern for future lab bundles. The generic root [`docker-compose.example.yml`](docker-compose.example.yml) remains available as a minimal reference.
+
 ## Artwork Delivery Modes (`ARTWORK_MODE`)
 
 | Mode | `requireSignedArtworkFetch` | Behavior |
