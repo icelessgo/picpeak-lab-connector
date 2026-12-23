@@ -42,10 +42,11 @@ function startMockArtworkServer({ requireSigned = true } = {}) {
     requests.push({ method: req.method, url: req.url, signature: sig || null });
 
     if (requireSigned) {
+      const requestPath = (req.url || '/').split('?')[0];
       const check = verifyConnectorSignature({
-        rawBody: '',
+        rawBody: `${(req.method || 'GET').toUpperCase()} ${requestPath}`,
         signatureHeader: sig,
-        secret: OUTBOUND_SECRET
+        secret: WEBHOOK_SECRET
       });
       if (!check.valid) {
         res.writeHead(401, { 'content-type': 'application/json' });

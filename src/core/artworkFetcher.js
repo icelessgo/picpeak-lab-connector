@@ -139,15 +139,17 @@ function resolveArtworkForSubmission({ tenantConfig, submissionReq, grantStore, 
 }
 
 /**
- * Opens a zero-disk streaming fetch from PicPeak's artwork endpoint, signing the empty GET body
- * with `X-PicPeak-Lab-Signature` (`outboundSecret`), verifying `Content-Length`, and hashing
- * bytes via SHA-256 on the fly as they pass through a `Transform` stream.
+ * Opens a zero-disk streaming fetch from PicPeak's artwork endpoint, signing
+ * `${method} ${pathname}` with `X-PicPeak-Lab-Signature` (`webhookSecret`),
+ * verifying `Content-Length`, and hashing bytes via SHA-256 on the fly as they
+ * pass through a `Transform` stream.
  *
  * @param {{
  *   sourceUrl: string,
  *   expectedSha256: string,
  *   expectedSizeBytes: number,
- *   outboundSecret: string,
+ *   webhookSecret?: string,
+ *   outboundSecret?: string,
  *   signed?: boolean,
  *   method?: 'GET'|'HEAD',
  *   timeoutMs?: number,
@@ -158,17 +160,21 @@ async function openVerifiedArtworkStream({
   sourceUrl,
   expectedSha256,
   expectedSizeBytes,
+  webhookSecret,
   outboundSecret,
   signed = true,
   method = 'GET',
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   fetchImpl = globalThis.fetch
 }) {
+  const signingSecret = webhookSecret || outboundSecret;
   const headers = {
     accept: '*/*'
   };
   if (signed) {
-    headers['x-picpeak-lab-signature'] = signConnectorPayload('', outboundSecret);
+    const normalizedMethod = String(method || 'GET').toUpperCase();
+    const requestPath = new URL(sourceUrl).pathname;
+    headers['x-picpeak-lab-signature'] = signConnectorPayload(`${normalizedMethod} ${requestPath}`, signingSecret);
   }
 
   const controller = new AbortController();

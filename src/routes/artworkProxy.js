@@ -11,8 +11,8 @@ const ARTWORK_PROXY_RE = /^\/artwork-proxy\/([^/]+)$/;
  * for URL-pull labs (Prodigi) running with `ARTWORK_MODE=proxy`.
  *
  * Streams SHA-256-verified bytes on-demand from PicPeak with zero disk writes,
- * attaching `X-PicPeak-Lab-Signature` (`outboundSecret`) server-side so PicPeak
- * never exposes unsigned public links.
+ * attaching `X-PicPeak-Lab-Signature` (`webhookSecret` over `${method} ${path}`)
+ * server-side so PicPeak never exposes unsigned public links.
  *
  * @param {{
  *   resolveTenant: (req: import('node:http').IncomingMessage) => Promise<import('../tenants/types').TenantConfig>,
@@ -51,7 +51,7 @@ function createArtworkProxyHandler({ resolveTenant, grantStore, fetchImpl }) {
       sourceUrl: grant.sourceUrl,
       expectedSha256: grant.sha256,
       expectedSizeBytes: grant.sizeBytes,
-      outboundSecret: tenant.outboundSecret,
+      webhookSecret: tenant.webhookSecret,
       signed: true,
       method,
       fetchImpl
