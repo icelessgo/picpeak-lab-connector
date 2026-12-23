@@ -1,5 +1,5 @@
 {
-  "$comment": "Starter EU/Global Prodigi v4 SKU preset aligned with print-lab-connector/v1 (strict 1:1 externalProductCode, no SKU_ALIAS_MAP). Verify exact Prodigi v4 SKUs and attributes against your live Prodigi sandbox catalog before production use.",
+  "$comment": "Starter EU/Global Prodigi v4 SKU preset aligned with print-lab-connector/v1 (strict 1:1 externalProductCode, no SKU_ALIAS_MAP). Verified against Prodigi v4 sandbox catalog (GET /v4.0/Products/{sku}) on 2026-12-23: paper finish is baked into each SKU, so externalOptions only sets printArea=default (sending finish triggers UnexpectedAttributes).",
   "presetVersion": "1.0",
   "contractVersion": "1.0",
   "provider": "prodigi",
@@ -13,34 +13,34 @@
   "mappings": [
     {
       "id": "prodigi-lustre-10x15",
-      "label": "10x15 cm (4x6 in) Lustre Photographic Print",
+      "label": "10x15 cm (4x6 in) Photographic Art Print, 240gsm (LPP)",
       "recommendedTrimMm": { "width": 102, "height": 152 },
       "recommendedDpi": 300,
       "externalProductCode": "GLOBAL-PAP-4X6",
-      "externalOptions": { "finish": "lustre", "printArea": "default" },
+      "externalOptions": { "printArea": "default" },
       "defaultShippingServiceCode": "Standard"
     },
     {
       "id": "prodigi-lustre-13x18",
-      "label": "13x18 cm (5x7 in) Lustre Photographic Print",
+      "label": "12.7x17.8 cm (5x7 in) Photographic Art Print, 240gsm (LPP)",
       "recommendedTrimMm": { "width": 127, "height": 178 },
       "recommendedDpi": 300,
       "externalProductCode": "GLOBAL-PAP-5X7",
-      "externalOptions": { "finish": "lustre", "printArea": "default" },
+      "externalOptions": { "printArea": "default" },
       "defaultShippingServiceCode": "Standard"
     },
     {
       "id": "prodigi-matte-20x25",
-      "label": "20x25 cm (8x10 in) Matte Photographic Print",
+      "label": "20x25 cm (8x10 in) Photographic Art Print, 240gsm (LPP)",
       "recommendedTrimMm": { "width": 203, "height": 254 },
       "recommendedDpi": 300,
       "externalProductCode": "GLOBAL-PAP-8X10",
-      "externalOptions": { "finish": "matte", "printArea": "default" },
+      "externalOptions": { "printArea": "default" },
       "defaultShippingServiceCode": "Standard"
     },
     {
       "id": "prodigi-fineart-30x45",
-      "label": "30x45 cm (12x18 in) Fine Art Print",
+      "label": "30x45 cm (12x18 in) Enhanced Matte Art Paper, 200gsm (EMA)",
       "recommendedTrimMm": { "width": 305, "height": 457 },
       "recommendedDpi": 300,
       "externalProductCode": "GLOBAL-FAP-12X18",
