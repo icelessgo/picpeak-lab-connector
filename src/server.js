@@ -6,6 +6,7 @@ const {
   ConfigurationError,
   ValidationError,
   PayloadTooLargeError,
+  NotImplementedError,
   toErrorResponse
 } = require('./contract/errors');
 const { createTenantResolver } = require('./tenants/resolver');
@@ -147,12 +148,32 @@ function createAppServer(options = {}) {
   return server;
 }
 
-function startFromEnv() {
+async function runStartupProbe(tenant, adapterRegistry, env = process.env) {
+  const skip = String(env.SKIP_STARTUP_PROBE || '').trim().toLowerCase() === 'true';
+  if (skip) {
+    return { skipped: true };
+  }
+  const adapter = adapterRegistry.getAdapter(tenant.provider);
+  try {
+    return await adapter.verifyModeAndAuth(tenant);
+  } catch (err) {
+    if (err instanceof NotImplementedError) {
+      return { skipped: true, reason: err.code };
+    }
+    throw err;
+  }
+}
+
+async function startFromEnv() {
   const port = parsePort(process.env.PORT);
   const host = process.env.HOST || DEFAULT_HOST;
   const tenantResolver = createTenantResolver({ env: process.env });
   const initialTenant = tenantResolver.resolve(null);
-  const server = createAppServer({ tenantResolver });
+  const adapterRegistry = createAdapterRegistry();
+
+  await runStartupProbe(initialTenant, adapterRegistry, process.env);
+
+  const server = createAppServer({ tenantResolver, adapterRegistry });
 
   server.listen(port, host, () => {
     console.info(
@@ -178,12 +199,16 @@ function startFromEnv() {
 }
 
 if (require.main === module) {
-  startFromEnv();
+  startFromEnv().catch((err) => {
+    console.error(`[picpeak-lab-connector] startup failed: ${err?.message || err}`);
+    process.exit(1);
+  });
 }
 
 module.exports = {
   DEFAULT_PORT,
   DEFAULT_HOST,
   DEFAULT_MAX_BODY_BYTES,
+  runStartupProbe,
   createAppServer
 };

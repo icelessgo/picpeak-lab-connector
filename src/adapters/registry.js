@@ -1,20 +1,18 @@
 'use strict';
 
 const { ConfigurationError } = require('../contract/errors');
-const { assertAdapterInterface, createNotImplementedAdapter } = require('./base');
+const { assertAdapterInterface } = require('./base');
+const { prodigiAdapter } = require('./prodigi');
 const whccAdapter = require('./whcc');
 
 /**
- * Default adapter registry for Milestone 1.
+ * Default adapter registry for Milestone 2.
+ * - `prodigi`: Prodigi v4 adapter.
  * - `whcc`: boundary stub (throws `NOT_IMPLEMENTED`).
- * - `prodigi`: placeholder boundary stub until Milestone 2 lands `src/adapters/prodigi/`.
  */
 function createDefaultAdapters() {
   return {
-    prodigi: createNotImplementedAdapter(
-      'prodigi',
-      'Prodigi v4 adapter is scheduled for Milestone 2'
-    ),
+    prodigi: prodigiAdapter,
     whcc: whccAdapter
   };
 }

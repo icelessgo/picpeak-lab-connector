@@ -3,6 +3,7 @@
 const { ConfigurationError } = require('../contract/errors');
 const { MODES, UUID_RE } = require('../contract/schema');
 const { timingSafeEqualStr } = require('../contract/hmac');
+const { validateOverrideUrl } = require('../adapters/prodigi/client');
 
 const SUPPORTED_PROVIDERS = Object.freeze(['prodigi', 'whcc']);
 const SUPPORTED_ARTWORK_MODES = Object.freeze(['direct', 'proxy']);
@@ -125,10 +126,13 @@ function loadSingleTenantConfig(env = process.env) {
     'PICPEAK_WEBHOOK_URL'
   );
 
-  const apiBaseUrlOverride = validateOptionalUrl(
-    readOptionalString(env, 'API_BASE_URL_OVERRIDE'),
-    'API_BASE_URL_OVERRIDE'
-  );
+  const rawApiBaseUrlOverride = readOptionalString(env, 'API_BASE_URL_OVERRIDE');
+  const apiBaseUrlOverride = rawApiBaseUrlOverride
+    ? validateOverrideUrl(rawApiBaseUrlOverride, {
+        mode: provider === 'prodigi' ? mode : null,
+        label: 'API_BASE_URL_OVERRIDE'
+      })
+    : null;
 
   const labWebhookToken = readOptionalString(env, 'LAB_WEBHOOK_TOKEN');
   const pollIntervalSeconds = parsePollIntervalSeconds(env.POLL_INTERVAL_SECONDS);

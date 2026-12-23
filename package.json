@@ -10,7 +10,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/unit/*.test.js"
+    "test": "node --test test/unit/*.test.js test/integration/*.test.js"
   },
   "license": "Apache-2.0"
 }
