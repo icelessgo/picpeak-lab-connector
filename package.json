@@ -1,0 +1,16 @@
+{
+  "name": "picpeak-lab-connector",
+  "version": "0.1.0",
+  "description": "Standalone companion print-lab connector implementing print-lab-connector/v1 for PicPeak #2341",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/unit/*.test.js"
+  },
+  "license": "Apache-2.0"
+}
