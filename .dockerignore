@@ -1,0 +1,11 @@
+.git/
+.gitignore
+node_modules/
+test/
+*.env
+.env*
+*.log
+coverage/
+README.md
+docker-compose.example.yml
+.DS_Store

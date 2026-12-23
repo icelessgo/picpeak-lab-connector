@@ -261,5 +261,6 @@ module.exports = {
   DEFAULT_HOST,
   DEFAULT_MAX_BODY_BYTES,
   runStartupProbe,
+  startFromEnv,
   createAppServer
 };

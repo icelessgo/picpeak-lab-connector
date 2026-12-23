@@ -1,0 +1,64 @@
+# picpeak-lab-connector
+
+Standalone, zero-dependency companion connector service implementing **`print-lab-connector/v1`** for PicPeak `#2341`.
+
+- **Zero provider code in `picpeak-upstream`** — runs as a small (~40–60 MiB RSS) Node 22 Alpine container (`linux/amd64` and `linux/arm64` / Raspberry Pi 4).
+- **Strict contract & crypto parity** — timestamped HMAC-SHA256 (`X-PicPeak-Lab-Signature`, ±300s window, `timingSafeEqual`), strict unknown-field rejection, mode parity (`422 MODE_MISMATCH`), bounded LRU idempotency cache (`409 IDEMPOTENCY_CONFLICT`).
+- **Locked conventions** — `externalProductCode` is strictly 1:1 with provider SKUs (no `SKU_ALIAS_MAP`), zero built-in ACME/TLS, and `POLL_INTERVAL_SECONDS` defaults to `0`.
+
+## Quick Start (`--init` + Docker Compose)
+
+1. Generate distinct secrets and verify your Prodigi key belongs to the configured mode:
+
+   ```bash
+   docker run --rm \
+     -e LAB_MODE=test \
+     -e PRODIGI_API_KEY=<your-sandbox-key> \
+     ghcr.io/<owner>/picpeak-lab-connector:v1 --init
+   ```
+
+   Or locally with Node 22+:
+
+   ```bash
+   LAB_MODE=test PRODIGI_API_KEY=<your-sandbox-key> node bin/cli.js --init
+   ```
+
+2. Save the printed connector `.env` block and copy the matching `PICPEAK_PRINT_LAB_*` and `INTEGRATION_PRIVATE_ORIGINS` variables into PicPeak's backend environment.
+3. Start the container using [`docker-compose.example.yml`](docker-compose.example.yml) (`read_only: true`, `mem_limit: 128m`).
+4. In PicPeak → **Settings → Print Sales → API Connections**, paste the printed **Base URL**, **Mode**, **Secret Source (`env_ref`)**, and **Secret Prefix**.
+
+## Artwork Delivery Modes (`ARTWORK_MODE`)
+
+| Mode | `requireSignedArtworkFetch` | Behavior |
+|---|---|---|
+| `direct` (default for Prodigi) | `false` | Passes PicPeak's short-lived capability URL straight to Prodigi. Zero image bytes transit the connector. Requires PicPeak's artwork endpoint to be publicly reachable via HTTPS by Prodigi. |
+| `proxy` | `true` | Connector issues ephemeral `/artwork-proxy/:grantId` URLs (`PUBLIC_BASE_URL` **required** for Prodigi; S3/R2 staging is deferred). On pull, the connector signs the request to PicPeak with `X-PicPeak-Lab-Signature` (`OUTBOUND_SECRET`), verifies `Content-Length` + streaming `SHA-256`, and holds back the final chunk until verified — **zero disk writes**. |
+
+## Webhooks & NAT-Friendly Updates
+
+- **PicPeak-driven polling (default, `POLL_INTERVAL_SECONDS=0`)**: PicPeak's built-in reconciliation worker polls `GET /v1/submissions/:submissionId`. Works behind NAT with no port forwarding.
+- **Inbound Prodigi push relay (`POST /webhooks/prodigi/:labWebhookToken`)**: Requires `PUBLIC_BASE_URL`, `LAB_WEBHOOK_TOKEN` (16–128 URL-safe chars, distinct from HMAC secrets), `PICPEAK_CONNECTION_ID`, and `PICPEAK_WEBHOOK_URL`. Uses zero-trust verification: ignores status fields in the inbound CloudEvent body, performs an authoritative read-only `GET /v4.0/Orders/:id`, and relays a signed `WebhookEventEnvelope` to PicPeak with 3-attempt exponential backoff on `5xx`/`429`/network errors.
+- **Optional connector-side poller (`POLL_INTERVAL_SECONDS=300`)**: For private Docker networks where PicPeak and the connector can reach each other without exposing public webhooks. Requires `PICPEAK_CONNECTION_ID` and `PICPEAK_WEBHOOK_URL`.
+
+## Network & TLS Rules (`INTEGRATION_PRIVATE_ORIGINS`)
+
+PicPeak's `connectorClient.js` enforces strict transport rules:
+
+- **`LAB_MODE=test` on Docker/LAN (`http://`)**: Add `INTEGRATION_PRIVATE_ORIGINS="http://picpeak-lab-connector:8080"` to PicPeak's backend environment.
+- **`LAB_MODE=live` (`https://` mandatory)**: Terminate TLS in front of this container using Traefik, Caddy, Nginx, or Cloudflare Tunnel (e.g. `https://lab-connector.yourdomain.com`). This container does **not** include built-in ACME/Let's Encrypt TLS. If the hostname resolves to a private/LAN IP, also include it in `INTEGRATION_PRIVATE_ORIGINS`.
+
+## Presets & Provider Adapters
+
+- Starter SKU presets live under `presets/` (`schema.json` and `prodigi-eu-standard.v1.json`). Verify exact Prodigi v4 SKUs and attributes against your live Prodigi sandbox catalog before production use.
+- **Adapters**: `prodigi` (v4) is implemented; `whcc` is a boundary stub returning `501 NOT_IMPLEMENTED`.
+
+## Testing & Conformance
+
+```bash
+npm test            # Unit + integration tests (native node:test)
+npm run conformance # Runs PicPeak's unmodified printLabConnectorConformance.test.js over HTTP
+```
+
+## Future Tier 2 Multi-Tenant Seam
+
+Every route resolves a `TenantConfig` via `src/tenants/resolver.js` before invoking an adapter, and adapters never read `process.env`. Upgrading to a multi-tenant hosted gateway requires swapping `singleTenantShim.js` for a DB/Redis-backed resolver, replacing the in-memory `IdempotencyCache` / `ArtworkProxyGrantStore` with shared stores, and encrypting per-tenant credentials — with zero adapter rewrites.
