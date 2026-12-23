@@ -22,6 +22,7 @@ const {
   validateCancelResponse
 } = require('../contract/schema');
 const { hashRequestPayload } = require('../core/idempotencyCache');
+const { resolveArtworkForSubmission } = require('../core/artworkFetcher');
 
 const SUBMISSION_ITEM_RE = /^\/v1\/submissions\/([^/]+)$/;
 const SUBMISSION_CANCEL_RE = /^\/v1\/submissions\/([^/]+)\/cancel$/;
@@ -75,7 +76,8 @@ function createConnectorV1Handler({
   resolveTenant,
   verifyOutboundHmac,
   adapterRegistry,
-  idempotencyCache
+  idempotencyCache,
+  grantStore = null
 }) {
   return async function handleRequest(req, pathname, rawBody) {
     const method = (req.method || 'GET').toUpperCase();
@@ -147,10 +149,16 @@ function createConnectorV1Handler({
         return { statusCode: cached.statusCode, body: cached.response };
       }
 
+      const resolvedArtwork = resolveArtworkForSubmission({
+        tenantConfig: tenant,
+        submissionReq: validatedReq,
+        grantStore
+      });
+
       const adapter = adapterRegistry.getAdapter(tenant.provider);
       const result = await adapter.createSubmission(tenant, validatedReq, {
         idempotencyKey,
-        resolvedArtwork: null
+        resolvedArtwork
       });
       const validatedRes = validateSubmissionResponse(result);
       assertResponseMode(validatedRes, tenant);

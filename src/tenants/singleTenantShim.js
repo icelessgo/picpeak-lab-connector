@@ -135,6 +135,20 @@ function loadSingleTenantConfig(env = process.env) {
     : null;
 
   const labWebhookToken = readOptionalString(env, 'LAB_WEBHOOK_TOKEN');
+  if (labWebhookToken !== null && !/^[A-Za-z0-9_-]{16,128}$/.test(labWebhookToken)) {
+    throw new ConfigurationError(
+      'LAB_WEBHOOK_TOKEN must be 16-128 URL-safe characters (letters, digits, "-", "_")'
+    );
+  }
+  if (
+    labWebhookToken !== null &&
+    (timingSafeEqualStr(labWebhookToken, outboundSecret) ||
+      timingSafeEqualStr(labWebhookToken, webhookSecret))
+  ) {
+    throw new ConfigurationError(
+      'LAB_WEBHOOK_TOKEN must be distinct from OUTBOUND_SECRET and WEBHOOK_SECRET'
+    );
+  }
   const pollIntervalSeconds = parsePollIntervalSeconds(env.POLL_INTERVAL_SECONDS);
 
   if (pollIntervalSeconds > 0 && (!picpeakWebhookUrl || !connectionId)) {

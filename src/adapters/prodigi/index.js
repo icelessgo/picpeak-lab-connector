@@ -2,17 +2,20 @@
 
 const {
   ConnectorError,
+  ValidationError,
+  ConfigurationError,
   ModeMismatchError,
   UnauthorizedError,
-  NotFoundError,
-  NotImplementedError
+  NotFoundError
 } = require('../../contract/errors');
 const {
   CONTRACT_VERSION,
   ADDRESS_FIELDS,
-  WEBHOOK_EVENT_TYPES
+  WEBHOOK_EVENT_TYPES,
+  UUID_RE
 } = require('../../contract/schema');
 const { assertAdapterInterface } = require('../base');
+const { buildWebhookEnvelope } = require('../../core/webhookRelay');
 const {
   PRODIGI_BASE_URLS,
   PRODIGI_ENV_LABELS,
@@ -351,16 +354,130 @@ function createProdigiAdapter(options = {}) {
       };
     },
 
-    async parseAndVerifyInboundWebhook() {
-      throw new NotImplementedError(
-        'prodigi.parseAndVerifyInboundWebhook: Inbound webhook relay is scheduled for Milestone 3',
-        'NOT_IMPLEMENTED',
-        { provider: 'prodigi', method: 'parseAndVerifyInboundWebhook' }
-      );
+    /**
+     * Zero-trust Prodigi CloudEvents webhook verification:
+     * Ignores status fields inside the inbound webhook body, extracts the order ID
+     * (`subject`), fetches the authoritative order via `GET /v4.0/Orders/{orderId}`
+     * with `X-API-Key`, verifies `merchantReference` is a PicPeak submission UUID,
+     * and returns strict `WebhookEventEnvelope[]`.
+     */
+    async parseAndVerifyInboundWebhook(tenantConfig, { rawBody }) {
+      if (!tenantConfig.connectionId) {
+        throw new ConfigurationError(
+          'PICPEAK_CONNECTION_ID is required to process inbound Prodigi webhooks'
+        );
+      }
+      const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || '');
+      let event;
+      try {
+        event = JSON.parse(text);
+      } catch {
+        throw new ValidationError('Inbound Prodigi webhook body must be valid JSON', null, 'INVALID_JSON');
+      }
+      if (!event || typeof event !== 'object' || Array.isArray(event)) {
+        throw new ValidationError('Inbound Prodigi webhook body must be a JSON object');
+      }
+
+      const orderId =
+        (typeof event.subject === 'string' && event.subject.trim()) ||
+        (typeof event.data?.order?.id === 'string' && event.data.order.id.trim()) ||
+        null;
+      if (!orderId) {
+        throw new ValidationError('Inbound Prodigi webhook missing order identifier (subject)');
+      }
+
+      const client = buildClient(tenantConfig);
+      const res = await client.getOrderById(orderId);
+      if (res.status === 404) {
+        return [];
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new UnauthorizedError(
+          `Prodigi authentication failed for LAB_MODE=${tenantConfig.mode}`,
+          'INVALID_API_KEY'
+        );
+      }
+      if (!res.ok) {
+        const mapped = mapProdigiError(res.status, res.json, {
+          fallbackCode: 'PRODIGI_ERROR',
+          fallbackText: res.text,
+          apiKey: tenantConfig.apiKey
+        });
+        throw new ConnectorError(mapped.message, 502, mapped.code);
+      }
+
+      const order = res.json?.order || res.json;
+      const merchantReference = order?.merchantReference;
+      if (typeof merchantReference !== 'string' || !UUID_RE.test(merchantReference)) {
+        // Ignore unrelated orders on the same Prodigi account.
+        return [];
+      }
+
+      const statusResponse = mapProdigiOrderToSubmissionStatusResponse(order, {
+        mode: tenantConfig.mode,
+        submissionId: merchantReference,
+        nowIso: new Date(nowFn()).toISOString()
+      });
+
+      const eventId = typeof event.id === 'string' && event.id.trim()
+        ? event.id.trim()
+        : undefined;
+      const occurredAt = typeof event.time === 'string' && Number.isFinite(Date.parse(event.time))
+        ? new Date(Date.parse(event.time)).toISOString()
+        : undefined;
+
+      const envelope = buildWebhookEnvelope({
+        tenantConfig,
+        submissionId: merchantReference,
+        eventId,
+        occurredAt,
+        statusResponse
+      });
+      return [envelope];
     }
   };
 
   return assertAdapterInterface(adapter);
+}
+
+/**
+ * Fetches recent Prodigi orders for the optional NAT-friendly status poller.
+ * Only returns orders whose `merchantReference` is a valid PicPeak submission UUID.
+ */
+async function listProdigiSubmissionStatuses(tenantConfig, options = {}) {
+  const client = createProdigiClient({
+    mode: tenantConfig.mode,
+    apiKey: tenantConfig.apiKey,
+    baseUrlOverride: tenantConfig.apiBaseUrlOverride,
+    timeoutMs: options.timeoutMs,
+    maxResponseBytes: options.maxResponseBytes,
+    fetchImpl: options.fetchImpl
+  });
+  const res = await client.listOrders({ top: options.top ?? 100 });
+  if (!res.ok) {
+    const mapped = mapProdigiError(res.status, res.json, {
+      fallbackCode: 'PRODIGI_ERROR',
+      fallbackText: res.text,
+      apiKey: tenantConfig.apiKey
+    });
+    throw new ConnectorError(`Prodigi status poll failed: ${mapped.message}`, 502, mapped.code);
+  }
+  const orders = Array.isArray(res.json?.orders) ? res.json.orders : [];
+  const nowIso = new Date((options.now || (() => Date.now()))()).toISOString();
+  const statuses = [];
+  for (const order of orders) {
+    if (typeof order?.merchantReference !== 'string' || !UUID_RE.test(order.merchantReference)) {
+      continue;
+    }
+    statuses.push(
+      mapProdigiOrderToSubmissionStatusResponse(order, {
+        mode: tenantConfig.mode,
+        submissionId: order.merchantReference,
+        nowIso
+      })
+    );
+  }
+  return statuses;
 }
 
 const prodigiAdapter = createProdigiAdapter();
@@ -368,5 +485,6 @@ const prodigiAdapter = createProdigiAdapter();
 module.exports = {
   PRODIGI_BASE_URLS,
   createProdigiAdapter,
+  listProdigiSubmissionStatuses,
   prodigiAdapter
 };

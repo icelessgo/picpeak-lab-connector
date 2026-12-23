@@ -14,8 +14,14 @@ const { redactTenantConfig } = require('./tenants/singleTenantShim');
 const { createResolveTenantMiddleware } = require('./middleware/resolveTenant');
 const { createVerifyOutboundHmacMiddleware } = require('./middleware/verifyOutboundHmac');
 const { IdempotencyCache } = require('./core/idempotencyCache');
+const { ArtworkProxyGrantStore } = require('./core/artworkFetcher');
+const { createWebhookRelay } = require('./core/webhookRelay');
+const { createStatusPoller } = require('./core/statusPoller');
 const { createAdapterRegistry } = require('./adapters/registry');
+const { listProdigiSubmissionStatuses } = require('./adapters/prodigi');
 const { createConnectorV1Handler } = require('./routes/connectorV1');
+const { createArtworkProxyHandler } = require('./routes/artworkProxy');
+const { createLabWebhooksHandler } = require('./routes/labWebhooks');
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_HOST = '0.0.0.0';
@@ -112,6 +118,8 @@ function createAppServer(options = {}) {
   });
   const adapterRegistry = options.adapterRegistry || createAdapterRegistry();
   const idempotencyCache = options.idempotencyCache || new IdempotencyCache();
+  const grantStore = options.grantStore || new ArtworkProxyGrantStore();
+  const webhookRelay = options.webhookRelay || createWebhookRelay({ fetchImpl: options.webhookFetchImpl });
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const logger = options.logger || console;
 
@@ -125,16 +133,45 @@ function createAppServer(options = {}) {
     resolveTenant,
     verifyOutboundHmac,
     adapterRegistry,
-    idempotencyCache
+    idempotencyCache,
+    grantStore
+  });
+  const handleArtworkProxy = createArtworkProxyHandler({
+    resolveTenant,
+    grantStore,
+    fetchImpl: options.artworkFetchImpl
+  });
+  const handleLabWebhook = createLabWebhooksHandler({
+    resolveTenant,
+    adapterRegistry,
+    webhookRelay
   });
 
   const server = http.createServer(async (req, res) => {
     try {
       const pathname = extractPathname(req);
+
+      // Zero-disk streaming artwork proxy handles its own response lifecycle.
+      const proxied = await handleArtworkProxy(req, res, pathname);
+      if (proxied) {
+        return;
+      }
+
       const rawBody = await readRawBody(req, maxBodyBytes);
+
+      const webhookResult = await handleLabWebhook(req, pathname, rawBody);
+      if (webhookResult !== null) {
+        sendJson(res, webhookResult.statusCode, webhookResult.body);
+        return;
+      }
+
       const result = await handleV1(req, pathname, rawBody);
       sendJson(res, result.statusCode, result.body);
     } catch (err) {
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
+      }
       const mode = req.tenant?.mode || 'test';
       const statusCode = err instanceof ConnectorError ? err.statusCode : 500;
       if (statusCode >= 500 && !(err instanceof ConnectorError)) {
@@ -173,17 +210,31 @@ async function startFromEnv() {
 
   await runStartupProbe(initialTenant, adapterRegistry, process.env);
 
-  const server = createAppServer({ tenantResolver, adapterRegistry });
+  const webhookRelay = createWebhookRelay();
+  const server = createAppServer({ tenantResolver, adapterRegistry, webhookRelay });
+
+  const poller = createStatusPoller({
+    tenantConfig: initialTenant,
+    webhookRelay,
+    fetchStatuses: async (tenant) => {
+      if (tenant.provider === 'prodigi') {
+        return listProdigiSubmissionStatuses(tenant);
+      }
+      return [];
+    }
+  });
 
   server.listen(port, host, () => {
     console.info(
       '[picpeak-lab-connector] listening',
       JSON.stringify({ host, port, tenant: redactTenantConfig(initialTenant) })
     );
+    poller.start();
   });
 
   const shutdown = (signal) => {
     console.info(`[picpeak-lab-connector] received ${signal}, shutting down`);
+    poller.stop();
     server.close(() => {
       process.exit(0);
     });
