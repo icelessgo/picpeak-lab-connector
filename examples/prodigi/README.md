@@ -14,7 +14,7 @@ Drop-in Tier 1 DIY setup for **Prodigi v4** (`test` sandbox and `live` productio
      -e LAB_PROVIDER=prodigi \
      -e LAB_MODE=test \
      -e PRODIGI_API_KEY=<your-prodigi-sandbox-key> \
-     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.0 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.1 --init
 
    # Or locally with Node 22+
    LAB_PROVIDER=prodigi LAB_MODE=test PRODIGI_API_KEY=<your-prodigi-sandbox-key> node ../../bin/cli.js --init

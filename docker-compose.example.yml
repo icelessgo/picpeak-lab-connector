@@ -2,7 +2,7 @@ services:
   picpeak-lab-connector:
     # Build locally (`docker build -t picpeak-lab-connector:v1 .`) or replace with
     # your published multi-arch image (linux/amd64 + linux/arm64 for Raspberry Pi 4).
-    image: ghcr.io/icelessgo/picpeak-lab-connector:v0.2.0
+    image: ghcr.io/icelessgo/picpeak-lab-connector:v0.2.1
     restart: unless-stopped
     read_only: true
     mem_limit: 128m

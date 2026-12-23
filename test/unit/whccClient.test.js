@@ -74,23 +74,29 @@ test('createWhccClient sends Bearer token, cancels 3xx redirects, and redacts to
 });
 
 test('createWhccClient enforces timeout across both headers and body read', async () => {
-  const bodyTimeoutClient = createWhccClient({
-    mode: 'test',
-    apiKey: 'whcc-token',
-    timeoutMs: 250,
-    fetchImpl: async (_url, opts) => {
-      const body = new ReadableStream({
-        start(controller) {
-          opts.signal.addEventListener('abort', () => controller.error(opts.signal.reason));
-        }
-      });
-      return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-  });
-  await assert.rejects(
-    () => bodyTimeoutClient.probeCatalog(),
-    (err) => err instanceof ConnectorError && err.code === 'WHCC_TIMEOUT' && err.statusCode === 504
-  );
+  // Production client timers call .unref(), so keep the event loop alive while fake fetch waits on signal.
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    const bodyTimeoutClient = createWhccClient({
+      mode: 'test',
+      apiKey: 'whcc-token',
+      timeoutMs: 250,
+      fetchImpl: async (_url, opts) => {
+        const body = new ReadableStream({
+          start(controller) {
+            opts.signal.addEventListener('abort', () => controller.error(opts.signal.reason));
+          }
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+    });
+    await assert.rejects(
+      () => bodyTimeoutClient.probeCatalog(),
+      (err) => err instanceof ConnectorError && err.code === 'WHCC_TIMEOUT' && err.statusCode === 504
+    );
+  } finally {
+    clearInterval(keepAlive);
+  }
 });
 
 test('createWhccClient enforces response byte cap and rejects invalid JSON on 2xx', async () => {

@@ -144,35 +144,41 @@ test('createProdigiClient cancels 3xx response body and redacts key before slici
 });
 
 test('createProdigiClient enforces bounded timeout across headers and body read', async () => {
-  const client = createProdigiClient({
-    mode: 'test',
-    apiKey: 'test-key',
-    timeoutMs: 250,
-    fetchImpl: async (_url, opts) => new Promise((_resolve, reject) => {
-      opts.signal.addEventListener('abort', () => reject(opts.signal.reason));
-    })
-  });
-  await assert.rejects(
-    () => client.listOrders({ top: 1 }),
-    (err) => err instanceof ConnectorError && err.code === 'PRODIGI_TIMEOUT' && err.statusCode === 504
-  );
+  // Production client timers call .unref(), so keep the event loop alive while fake fetch waits on signal.
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    const client = createProdigiClient({
+      mode: 'test',
+      apiKey: 'test-key',
+      timeoutMs: 250,
+      fetchImpl: async (_url, opts) => new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(opts.signal.reason));
+      })
+    });
+    await assert.rejects(
+      () => client.listOrders({ top: 1 }),
+      (err) => err instanceof ConnectorError && err.code === 'PRODIGI_TIMEOUT' && err.statusCode === 504
+    );
 
-  // Body read stalls after headers arrive.
-  const bodyTimeoutClient = createProdigiClient({
-    mode: 'test',
-    apiKey: 'test-key',
-    timeoutMs: 250,
-    fetchImpl: async (_url, opts) => {
-      const body = new ReadableStream({
-        start(controller) {
-          opts.signal.addEventListener('abort', () => controller.error(opts.signal.reason));
-        }
-      });
-      return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-  });
-  await assert.rejects(
-    () => bodyTimeoutClient.listOrders({ top: 1 }),
-    (err) => err instanceof ConnectorError && err.code === 'PRODIGI_TIMEOUT' && err.statusCode === 504
-  );
+    // Body read stalls after headers arrive.
+    const bodyTimeoutClient = createProdigiClient({
+      mode: 'test',
+      apiKey: 'test-key',
+      timeoutMs: 250,
+      fetchImpl: async (_url, opts) => {
+        const body = new ReadableStream({
+          start(controller) {
+            opts.signal.addEventListener('abort', () => controller.error(opts.signal.reason));
+          }
+        });
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+    });
+    await assert.rejects(
+      () => bodyTimeoutClient.listOrders({ top: 1 }),
+      (err) => err instanceof ConnectorError && err.code === 'PRODIGI_TIMEOUT' && err.statusCode === 504
+    );
+  } finally {
+    clearInterval(keepAlive);
+  }
 });

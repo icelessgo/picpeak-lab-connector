@@ -14,7 +14,7 @@ Standalone, zero-dependency companion connector service implementing **`print-la
    docker run --rm \
      -e LAB_MODE=test \
      -e PRODIGI_API_KEY=<your-sandbox-key> \
-     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.0 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.1 --init
    ```
 
    Or locally with Node 22+:
@@ -76,7 +76,7 @@ npm run conformance # Runs PicPeak's unmodified printLabConnectorConformance.tes
 - **`conformance`**: Optional job gated on the repository variable `PICPEAK_UPSTREAM_REPO` (e.g. `owner/picpeak`, with optional `PICPEAK_UPSTREAM_REF`). Skips cleanly with a notice when unset so CI stays green out of the box.
 - **`docker`**: Builds `linux/amd64` and `linux/arm64` images from [`Dockerfile`](Dockerfile) on every PR/push (no push on PRs or `main`). Pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) publishes to `ghcr.io/<github-owner>/<repo>` with semver tags (`v0.2.0`, `0.2.0`, `0.2`, `v0`).
 
-Image tags are published to `ghcr.io/icelessgo/picpeak-lab-connector` (`v0.2.0`, `0.2.0`, `0.2`, `v0`, and `latest` on non-prerelease tags).
+Image tags are published to `ghcr.io/icelessgo/picpeak-lab-connector` (`v0.2.1`, `0.2.1`, `0.2`, `v0`, and `latest` on non-prerelease tags).
 
 ## Future Tier 2 Multi-Tenant Seam
 
