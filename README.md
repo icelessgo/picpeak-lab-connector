@@ -14,7 +14,7 @@ Standalone, zero-dependency companion connector service implementing **`print-la
    docker run --rm \
      -e LAB_MODE=test \
      -e PRODIGI_API_KEY=<your-sandbox-key> \
-     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.1 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.3.0 --init
    ```
 
    Or locally with Node 22+:
@@ -32,7 +32,7 @@ Standalone, zero-dependency companion connector service implementing **`print-la
 Ready-to-copy per-lab Docker Compose bundles live under `examples/`:
 
 - **Prodigi (`v4`)**: [`examples/prodigi/`](examples/prodigi/) (drop-in [`docker-compose.yml`](examples/prodigi/docker-compose.yml) + [quick-start](examples/prodigi/README.md)), paired with verified starter SKU preset [`presets/prodigi-eu-standard.v1.json`](presets/prodigi-eu-standard.v1.json).
-- **WHCC**: [`examples/whcc/`](examples/whcc/) (drop-in [`docker-compose.yml`](examples/whcc/docker-compose.yml) + [quick-start](examples/whcc/README.md)), paired with illustrative starter preset [`presets/whcc-us-standard.v1.json`](presets/whcc-us-standard.v1.json) (verify against a live WHCC sandbox account before production use).
+- **WHCC**: [`examples/whcc/`](examples/whcc/) (drop-in [`docker-compose.yml`](examples/whcc/docker-compose.yml) + [quick-start](examples/whcc/README.md)), paired with verified starter preset [`presets/whcc-us-standard.v1.json`](presets/whcc-us-standard.v1.json) (WHCC Fulfillment API `2026-10`).
 
 `examples/prodigi/` establishes the layout pattern for future lab bundles. The generic root [`docker-compose.example.yml`](docker-compose.example.yml) remains available as a minimal reference.
 
@@ -59,7 +59,7 @@ PicPeak's `connectorClient.js` enforces strict transport rules:
 ## Presets & Provider Adapters
 
 - Starter SKU presets live under `presets/` (`schema.json`, `prodigi-eu-standard.v1.json`, and `whcc-us-standard.v1.json`).
-- **Adapters**: `prodigi` (v4, verified against live Prodigi sandbox) and `whcc` (implemented; verify REST paths/fields against a live WHCC sandbox account before production use).
+- **Adapters**: `prodigi` (v4, verified against live Prodigi sandbox) and `whcc` (Fulfillment API `2026-10`, verified against live WHCC staging).
 
 ## Testing & Conformance
 
@@ -76,7 +76,7 @@ npm run conformance # Runs PicPeak's unmodified printLabConnectorConformance.tes
 - **`conformance`**: Optional job gated on the repository variable `PICPEAK_UPSTREAM_REPO` (e.g. `owner/picpeak`, with optional `PICPEAK_UPSTREAM_REF`). Skips cleanly with a notice when unset so CI stays green out of the box.
 - **`docker`**: Builds `linux/amd64` and `linux/arm64` images from [`Dockerfile`](Dockerfile) on every PR/push (no push on PRs or `main`). Pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) publishes to `ghcr.io/<github-owner>/<repo>` with semver tags (`v0.2.0`, `0.2.0`, `0.2`, `v0`).
 
-Image tags are published to `ghcr.io/icelessgo/picpeak-lab-connector` (`v0.2.1`, `0.2.1`, `0.2`, `v0`, and `latest` on non-prerelease tags).
+Image tags are published to `ghcr.io/icelessgo/picpeak-lab-connector` (`v0.3.0`, `0.3.0`, `0.3`, `v0`, and `latest` on non-prerelease tags).
 
 ## Future Tier 2 Multi-Tenant Seam
 

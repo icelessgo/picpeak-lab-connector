@@ -3,9 +3,8 @@
 const http = require('node:http');
 
 const DEFAULT_KNOWN_PRODUCTS = Object.freeze({
-  'WHCC-PHOTO-4X6': 1.75,
-  'WHCC-PHOTO-5X7': 2.5,
-  'WHCC-PHOTO-8X10': 5.25
+  'photo-print': 1.25,
+  'fine-art-print': 6.5
 });
 
 const DEFAULT_SUPPORTED_COUNTRIES = Object.freeze(['US', 'CA', 'GB', 'IE', 'DE']);
@@ -19,38 +18,37 @@ function readBody(req) {
   });
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, contentType = 'application/json; charset=utf-8') {
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
   res.writeHead(statusCode, {
-    'content-type': 'application/json; charset=utf-8',
+    'content-type': contentType,
     'content-length': body.length
   });
   res.end(body);
 }
 
 /**
- * Deterministic mock WHCC Order Submit HTTP server for unit/integration tests.
- *
- * @param {{
- *   environment?: 'sandbox'|'live',
- *   apiKey?: string,
- *   knownProducts?: Record<string, number>,
- *   supportedCountries?: string[],
- *   scenario?: string
- * }} [options]
+ * Deterministic mock WHCC Fulfillment API (`2026-10`) HTTP server.
+ * Models `/v1/fulfillment/account`, `/v1/commerce/configured-products`,
+ * `/v1/commerce/submissions/calculate`, `/v1/commerce/submissions`,
+ * `/v1/fulfillment/orders/{id}`, and two-step cancellation (`cancel-actions` -> `cancellation`).
  */
 function createMockWhccServer(options = {}) {
   const environment = options.environment || 'sandbox';
-  const expectedToken = options.apiKey || (environment === 'live' ? 'whcc-live-token' : 'whcc-sandbox-token');
+  const expectedToken = options.apiKey || (environment === 'live' ? 'sk_live_whcc_mock' : 'sk_test_whcc_mock');
   const knownProducts = new Map(Object.entries(options.knownProducts || DEFAULT_KNOWN_PRODUCTS));
   const supportedCountries = new Set(options.supportedCountries || DEFAULT_SUPPORTED_COUNTRIES);
 
   let scenario = options.scenario || 'clean';
+  let cpCounter = 0;
+  let subCounter = 0;
   let orderCounter = 0;
-  let itemCounter = 0;
+  const configuredProducts = new Map();
+  const submissionsById = new Map();
+  const submissionsByRef = new Map();
+  const submissionsByIdemKey = new Map();
   const ordersById = new Map();
-  const ordersByMerchantRef = new Map();
-  const ordersByIdempotencyKey = new Map();
+  const cancelTokens = new Map();
   const requests = [];
   let server = null;
 
@@ -59,83 +57,17 @@ function createMockWhccServer(options = {}) {
   }
 
   function reset() {
+    cpCounter = 0;
+    subCounter = 0;
     orderCounter = 0;
-    itemCounter = 0;
+    configuredProducts.clear();
+    submissionsById.clear();
+    submissionsByRef.clear();
+    submissionsByIdemKey.clear();
     ordersById.clear();
-    ordersByMerchantRef.clear();
-    ordersByIdempotencyKey.clear();
+    cancelTokens.clear();
     requests.length = 0;
     scenario = options.scenario || 'clean';
-  }
-
-  function buildOrder(body) {
-    orderCounter += 1;
-    const orderId = `whcc_${environment}_${String(orderCounter).padStart(4, '0')}`;
-    const nowIso = '2026-12-23T13:30:00.123456Z';
-
-    const orderItems = (body.orderItems || []).map((item, idx) => {
-      itemCounter += 1;
-      return {
-        id: `wi_${itemCounter}`,
-        lineItemRef: item.lineItemRef !== undefined ? String(item.lineItemRef) : String(idx),
-        productUID: item.productUID,
-        quantity: item.quantity || 1,
-        status: scenario === 'queued' ? 'awaiting_assets' : 'in_production'
-      };
-    });
-
-    const packages = [];
-    let status = scenario === 'queued' ? 'queued' : 'in_production';
-    let canCancel = true;
-
-    if (scenario === 'multi_package' && orderItems.length >= 1) {
-      packages.push({
-        packageId: `pkg_${orderCounter}_1`,
-        carrier: 'UPS',
-        trackingNumber: '1Z999AA10123456784',
-        trackingUrl: 'https://tracking.example/ups/1Z999AA10123456784',
-        shippedAt: '2026-12-23T14:00:00Z',
-        status: 'Shipped',
-        items: [{ itemId: orderItems[0].id, quantity: 1 }]
-      });
-    } else if (scenario === 'insecure_tracking_url' && orderItems.length >= 1) {
-      packages.push({
-        packageId: `pkg_${orderCounter}_1`,
-        carrier: 'USPS',
-        trackingNumber: '9400111899223',
-        trackingUrl: 'http://insecure.example/usps/9400111899223',
-        shippedAt: '2026-12-23T14:00:00Z',
-        status: 'Shipped',
-        items: orderItems.map((it) => ({ itemId: it.id, quantity: it.quantity }))
-      });
-    } else if (scenario === 'already_shipped' && orderItems.length >= 1) {
-      status = 'shipped';
-      canCancel = false;
-      packages.push({
-        packageId: `pkg_${orderCounter}_1`,
-        carrier: 'FedEx',
-        trackingNumber: '748900112233',
-        trackingUrl: 'https://tracking.example/fedex/748900112233',
-        shippedAt: '2026-12-23T14:00:00Z',
-        deliveredAt: '2026-12-24T12:00:00Z',
-        status: 'Delivered',
-        items: orderItems.map((it) => ({ itemId: it.id, quantity: it.quantity }))
-      });
-    } else if (scenario === 'cancel_unavailable') {
-      canCancel = false;
-    }
-
-    return {
-      orderId,
-      confirmationId: orderId,
-      merchantReference: body.merchantReference,
-      status,
-      canCancel,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      orderItems,
-      packages
-    };
   }
 
   async function handleRequest(req, res) {
@@ -146,7 +78,7 @@ function createMockWhccServer(options = {}) {
       try {
         body = JSON.parse(rawBody);
       } catch {
-        return sendJson(res, 400, { message: 'Invalid JSON body' });
+        return sendJson(res, 400, { title: 'Invalid JSON body', status: 400 }, 'application/problem+json');
       }
     }
 
@@ -155,127 +87,270 @@ function createMockWhccServer(options = {}) {
       method: req.method,
       pathname: parsed.pathname,
       search: parsed.search,
-      hasBearerAuth: authHeader.startsWith('Bearer '),
+      apiVersion: req.headers['whcc-api-version'] || null,
       idempotencyKey: req.headers['idempotency-key'] || null,
       body
     });
 
     if (authHeader !== `Bearer ${expectedToken}`) {
-      return sendJson(res, 401, { message: 'Unauthorized bearer token' });
+      return sendJson(res, 401, { title: 'Unauthorized', status: 401 }, 'application/problem+json');
     }
 
     if (scenario === 'server_error') {
-      return sendJson(res, 500, { message: `WHCC internal failure echoing ${expectedToken}` });
+      return sendJson(res, 500, {
+        title: 'Internal Error',
+        detail: `WHCC failure echoing ${expectedToken}`,
+        status: 500
+      }, 'application/problem+json');
     }
 
-    // GET /api/Catalog
-    if (req.method === 'GET' && parsed.pathname === '/api/Catalog') {
+    // GET /api/v1/fulfillment/account
+    if (req.method === 'GET' && parsed.pathname === '/api/v1/fulfillment/account') {
       return sendJson(res, 200, {
-        categories: [],
-        products: Array.from(knownProducts.keys()).map((productUID) => ({ productUID }))
+        id: 'ACCT_MOCK_001',
+        accountId: `whcc_${environment}`,
+        brand: 'WHCC',
+        name: 'Mock Studio'
       });
     }
 
-    // GET /api/Order
-    if (req.method === 'GET' && parsed.pathname === '/api/Order') {
-      const ref = parsed.searchParams.get('merchantReference');
-      const limitRaw = parsed.searchParams.get('limit');
-      let orders;
-      if (ref) {
-        const order = ordersByMerchantRef.get(ref);
-        orders = order ? [order] : [];
-      } else {
-        orders = Array.from(ordersById.values());
-        if (limitRaw !== null) {
-          orders = orders.slice(0, Math.max(0, Number(limitRaw) || 0));
-        }
-      }
-      return sendJson(res, 200, { orders });
-    }
-
-    // GET /api/Order/:id
-    const getMatch = /^\/api\/Order\/([^/]+)$/.exec(parsed.pathname);
-    if (req.method === 'GET' && getMatch) {
-      const order = ordersById.get(decodeURIComponent(getMatch[1]));
-      if (!order) {
-        return sendJson(res, 404, { message: 'Order not found' });
-      }
-      return sendJson(res, 200, { order });
-    }
-
-    // POST /api/Order/:id/Cancel
-    const cancelMatch = /^\/api\/Order\/([^/]+)\/Cancel$/.exec(parsed.pathname);
-    if (req.method === 'POST' && cancelMatch) {
-      const order = ordersById.get(decodeURIComponent(cancelMatch[1]));
-      if (!order) {
-        return sendJson(res, 404, { message: 'Order not found' });
-      }
-      if (!order.canCancel) {
-        return sendJson(res, 409, { message: 'Order can no longer be cancelled' });
-      }
-      if (scenario === 'cancel_pending') {
-        order.canCancel = false;
-        return sendJson(res, 200, { order });
-      }
-      order.status = 'cancelled';
-      order.canCancel = false;
-      return sendJson(res, 200, { order });
-    }
-
-    // POST /api/Order/Quote
-    if (req.method === 'POST' && parsed.pathname === '/api/Order/Quote') {
-      if (!supportedCountries.has(body?.shipTo?.Country)) {
-        return sendJson(res, 400, { message: `Unsupported country "${body?.shipTo?.Country}"` });
-      }
-      let subtotal = 0;
-      for (const item of body?.orderItems || []) {
-        const unit = knownProducts.get(item.productUID);
+    // POST /api/v1/commerce/configured-products
+    if (req.method === 'POST' && parsed.pathname === '/api/v1/commerce/configured-products') {
+      const items = [];
+      let total = 0;
+      for (const cpReq of body?.configuredProducts || []) {
+        const unit = knownProducts.get(cpReq.productId);
         if (unit === undefined) {
-          return sendJson(res, 400, { message: `Unknown productUID "${item.productUID}"` });
+          return sendJson(res, 400, {
+            title: 'Your request parameters didn\'t validate.',
+            status: 400,
+            invalidParams: [{ name: 'productId', reason: `Unknown productId "${cpReq.productId}"` }]
+          }, 'application/problem+json');
         }
-        subtotal += unit * (item.quantity || 1);
+        cpCounter += 1;
+        const cpId = `CF_mock${String(cpCounter).padStart(20, '0')}`;
+        const qty = cpReq.selections?.quantity || 1;
+        const lineTotal = Number((unit * qty).toFixed(2));
+        total += lineTotal;
+        const record = {
+          configuredProductId: cpId,
+          productId: cpReq.productId,
+          quantity: qty,
+          unitPrice: { value: unit.toFixed(2), code: 'USD' },
+          totalPrice: { value: lineTotal.toFixed(2), code: 'USD' },
+          status: 'ready'
+        };
+        configuredProducts.set(cpId, record);
+        items.push(record);
       }
-      const shippingCost = body?.shippingMethod === 'Express' ? 14.5 : 5.95;
-      const response = {
-        currency: body?.currency || 'USD',
-        subtotal: subtotal.toFixed(2),
-        shippingCost: shippingCost.toFixed(2)
+      return sendJson(res, 201, {
+        items,
+        totalPrice: { value: total.toFixed(2), code: 'USD' }
+      });
+    }
+
+    // POST /api/v1/commerce/submissions/calculate
+    if (req.method === 'POST' && parsed.pathname === '/api/v1/commerce/submissions/calculate') {
+      if (body?.shipping?.address?.country && !supportedCountries.has(body.shipping.address.country)) {
+        return sendJson(res, 400, {
+          title: 'Your request parameters didn\'t validate.',
+          status: 400,
+          invalidParams: [{ name: 'shipping.address.country', reason: `Unsupported country "${body.shipping.address.country}"` }]
+        }, 'application/problem+json');
+      }
+
+      let productTotal = 0;
+      for (const item of body?.items || []) {
+        const cp = configuredProducts.get(item.configuredProductId);
+        if (!cp) {
+          return sendJson(res, 400, {
+            title: 'Unknown configuredProductId',
+            status: 400,
+            invalidParams: [{ name: 'items', reason: `Unknown product "${item.configuredProductId}"` }]
+          }, 'application/problem+json');
+        }
+        productTotal += Number(cp.unitPrice.value) * (item.quantity || cp.quantity || 1);
+      }
+
+      const shipping = body?.shipping?.priority === 'dropship_expedited' ? 14.5 : 9.95;
+      const subtotals = {
+        product: { value: productTotal.toFixed(2), code: 'USD' },
+        shipping: { value: shipping.toFixed(2), code: 'USD' }
       };
+      let totalValue = productTotal + shipping;
       if (scenario !== 'omit_tax') {
-        const tax = Number(((subtotal + shippingCost) * 0.08).toFixed(2));
-        response.tax = tax.toFixed(2);
-        response.total = (subtotal + shippingCost + tax).toFixed(2);
+        const tax = Number(((productTotal + shipping) * 0.08125).toFixed(2));
+        subtotals.salesTax = { value: tax.toFixed(2), code: 'USD', isExempt: false };
+        totalValue += tax;
       }
-      return sendJson(res, 200, response);
+
+      return sendJson(res, 200, {
+        accountId: `whcc_${environment}`,
+        totalPrice: {
+          value: totalValue.toFixed(2),
+          code: 'USD',
+          total: { value: (productTotal + shipping).toFixed(2), code: 'USD' },
+          subtotals
+        },
+        validation: { isValidForSubmit: true, isValidDiscount: null }
+      });
     }
 
-    // POST /api/Order/Submit
-    if (req.method === 'POST' && parsed.pathname === '/api/Order/Submit') {
+    // POST /api/v1/commerce/submissions
+    if (req.method === 'POST' && parsed.pathname === '/api/v1/commerce/submissions') {
       if (scenario === 'validation_failed') {
-        return sendJson(res, 400, { message: `Unknown productUID "${body?.orderItems?.[0]?.productUID || ''}"` });
+        return sendJson(res, 400, {
+          title: 'Validation failed',
+          status: 400,
+          invalidParams: [{ name: 'shipping.address.zip', reason: 'Invalid postal code' }]
+        }, 'application/problem+json');
       }
-      if (!supportedCountries.has(body?.shipTo?.Country)) {
-        return sendJson(res, 400, { message: 'Unsupported shipTo country' });
+      if (body?.shipping?.address?.country && !supportedCountries.has(body.shipping.address.country)) {
+        return sendJson(res, 400, {
+          title: 'Invalid address',
+          status: 400,
+          invalidParams: [{ name: 'shipping.address.country', reason: 'Unsupported country' }]
+        }, 'application/problem+json');
       }
-      for (const item of body?.orderItems || []) {
-        if (!knownProducts.has(item.productUID)) {
-          return sendJson(res, 400, { message: `Unknown productUID "${item.productUID}"` });
+      const idemKey = req.headers['idempotency-key'];
+      if (idemKey && submissionsByIdemKey.has(idemKey)) {
+        return sendJson(res, 202, submissionsByIdemKey.get(idemKey));
+      }
+
+      subCounter += 1;
+      const subId = `SUB_mock_${environment}_${String(subCounter).padStart(4, '0')}`;
+      const nowIso = '2026-12-23T14:30:00.123456Z';
+      const isQueued = scenario === 'queued';
+      const isMultiShip = scenario === 'multi_order';
+      const isAlreadyShipped = scenario === 'already_shipped';
+      const isInsecureUrl = scenario === 'insecure_tracking_url';
+      const isCancelUnavail = scenario === 'cancel_unavailable';
+
+      const orders = [];
+      if (!isQueued) {
+        const orderCount = isMultiShip ? 2 : 1;
+        for (let i = 0; i < orderCount; i += 1) {
+          orderCounter += 1;
+          const orderId = `FO_mock_${String(orderCounter).padStart(4, '0')}`;
+          const shipped = isAlreadyShipped || (isMultiShip && i === 0) || isInsecureUrl;
+          const shipments = shipped
+            ? [{
+                carrier: 'FedEx',
+                trackingNumber: `794644790${orderCounter}`,
+                trackingUrl: isInsecureUrl
+                  ? `http://insecure.example/track/${orderCounter}`
+                  : `https://www.fedex.com/fedextrack/?trknbr=794644790${orderCounter}`
+              }]
+            : [];
+          const orderObj = {
+            id: orderId,
+            orderNumber: String(100000 + orderCounter),
+            entry: subId,
+            reference: body.reference,
+            status: shipped ? 'order_shipped' : 'in_production',
+            createdAt: nowIso,
+            statusAt: nowIso,
+            cancelEligibility: {
+              eligible: !isAlreadyShipped && !isCancelUnavail,
+              reason: isAlreadyShipped ? 'order_completed' : (isCancelUnavail ? 'past_cutoff' : null),
+              status: isAlreadyShipped ? 'Shipped' : null,
+              ineligibleAt: isAlreadyShipped || isCancelUnavail ? nowIso : null
+            },
+            shipments
+          };
+          ordersById.set(orderId, orderObj);
+          orders.push({ id: orderId, orderNumber: orderObj.orderNumber, status: orderObj.status });
         }
       }
-      const idemKey = body?.idempotencyKey || req.headers['idempotency-key'];
-      if (idemKey && ordersByIdempotencyKey.has(idemKey)) {
-        return sendJson(res, 200, { order: ordersByIdempotencyKey.get(idemKey) });
-      }
 
-      const order = buildOrder(body);
-      ordersById.set(order.orderId, order);
-      if (order.merchantReference) ordersByMerchantRef.set(order.merchantReference, order);
-      if (idemKey) ordersByIdempotencyKey.set(idemKey, order);
+      const submission = {
+        id: subId,
+        reference: body.reference,
+        status: isQueued ? 'submitting' : (isAlreadyShipped ? 'shipped' : 'placed'),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        items: body.items || [],
+        orders
+      };
+      submissionsById.set(subId, submission);
+      if (submission.reference) submissionsByRef.set(submission.reference, submission);
+      if (idemKey) submissionsByIdemKey.set(idemKey, submission);
 
-      return sendJson(res, 200, { order });
+      return sendJson(res, 202, submission);
     }
 
-    return sendJson(res, 404, { message: `Unhandled ${req.method} ${parsed.pathname}` });
+    // GET /api/v1/commerce/submissions
+    if (req.method === 'GET' && parsed.pathname === '/api/v1/commerce/submissions') {
+      const ref = parsed.searchParams.get('reference');
+      const limitRaw = parsed.searchParams.get('limit');
+      let list;
+      if (ref) {
+        const sub = submissionsByRef.get(ref);
+        list = sub ? [sub] : [];
+      } else {
+        list = Array.from(submissionsById.values());
+        if (limitRaw !== null) list = list.slice(0, Math.max(0, Number(limitRaw) || 0));
+      }
+      return sendJson(res, 200, { submissions: list, hasMore: false });
+    }
+
+    // GET /api/v1/commerce/submissions/:id
+    const getSubMatch = /^\/api\/v1\/commerce\/submissions\/([^/]+)$/.exec(parsed.pathname);
+    if (req.method === 'GET' && getSubMatch) {
+      const sub = submissionsById.get(decodeURIComponent(getSubMatch[1]));
+      if (!sub) return sendJson(res, 404, { title: 'Not Found', status: 404 }, 'application/problem+json');
+      return sendJson(res, 200, sub);
+    }
+
+    // GET /api/v1/fulfillment/orders/:id
+    const getOrdMatch = /^\/api\/v1\/fulfillment\/orders\/([^/]+)$/.exec(parsed.pathname);
+    if (req.method === 'GET' && getOrdMatch) {
+      const order = ordersById.get(decodeURIComponent(getOrdMatch[1]));
+      if (!order) return sendJson(res, 404, { title: 'Not Found', status: 404 }, 'application/problem+json');
+      return sendJson(res, 200, order);
+    }
+
+    // POST /api/v1/fulfillment/orders/:id/cancel-actions
+    const cancelActMatch = /^\/api\/v1\/fulfillment\/orders\/([^/]+)\/cancel-actions$/.exec(parsed.pathname);
+    if (req.method === 'POST' && cancelActMatch) {
+      const order = ordersById.get(decodeURIComponent(cancelActMatch[1]));
+      if (!order) return sendJson(res, 404, { title: 'Not Found', status: 404 }, 'application/problem+json');
+      const token = `ctok_${order.id}_${Date.now()}`;
+      cancelTokens.set(token, order.id);
+      return sendJson(res, 200, {
+        token,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        cancelEligibility: order.cancelEligibility
+      });
+    }
+
+    // POST /api/v1/fulfillment/orders/:id/cancellation
+    const cancelExecMatch = /^\/api\/v1\/fulfillment\/orders\/([^/]+)\/cancellation$/.exec(parsed.pathname);
+    if (req.method === 'POST' && cancelExecMatch) {
+      const order = ordersById.get(decodeURIComponent(cancelExecMatch[1]));
+      if (!order) return sendJson(res, 404, { title: 'Not Found', status: 404 }, 'application/problem+json');
+      const token = body?.cancelToken;
+      if (!token || cancelTokens.get(token) !== order.id) {
+        return sendJson(res, 422, { title: 'Invalid cancel token', status: 422 }, 'application/problem+json');
+      }
+      cancelTokens.delete(token);
+      if (scenario === 'cancel_pending') {
+        order.cancelEligibility = { eligible: false, reason: 'cancel_requested', status: null, ineligibleAt: new Date().toISOString() };
+        return sendJson(res, 200, { id: order.id, orderNumber: order.orderNumber, outcome: 'cancellation_requested' });
+      }
+      order.status = 'canceled';
+      order.cancelEligibility = { eligible: false, reason: 'already_canceled', status: null, ineligibleAt: new Date().toISOString() };
+      const sub = submissionsById.get(order.entry);
+      if (sub) {
+        sub.status = 'canceled';
+        for (const o of sub.orders) {
+          if (o.id === order.id) o.status = 'canceled';
+        }
+      }
+      return sendJson(res, 200, { id: order.id, orderNumber: order.orderNumber, outcome: 'canceled' });
+    }
+
+    return sendJson(res, 404, { title: `Unhandled ${req.method} ${parsed.pathname}`, status: 404 }, 'application/problem+json');
   }
 
   return {
@@ -288,7 +363,7 @@ function createMockWhccServer(options = {}) {
     async start() {
       server = http.createServer((req, res) => {
         handleRequest(req, res).catch((err) => {
-          sendJson(res, 500, { message: err?.message || 'mock error' });
+          sendJson(res, 500, { title: err?.message || 'mock error', status: 500 }, 'application/problem+json');
         });
       });
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

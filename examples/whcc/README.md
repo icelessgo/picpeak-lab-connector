@@ -1,8 +1,8 @@
 # WHCC Bundle (`examples/whcc/`)
 
-Drop-in Tier 1 DIY setup for **WHCC** (`test` sandbox and `live` production), following the same layout as [`examples/prodigi/`](../prodigi/).
+Drop-in Tier 1 DIY setup for the **WHCC Fulfillment API (`2026-10`)** (`test` → `apis-stage.whcc.com/api`, `live` → `apis.whcc.com/api`), following the same layout as [`examples/prodigi/`](../prodigi/).
 
-> **Verification note:** The WHCC adapter's exact REST paths, bearer token acquisition (currently expects a pre-issued bearer token in `WHCC_API_KEY`), payload fields, and starter SKU UIDs in [`../../presets/whcc-us-standard.v1.json`](../../presets/whcc-us-standard.v1.json) **must** be verified against a live WHCC sandbox account before production use.
+> **Verified against WHCC staging (`2026-10`):** Uses direct `sk_...` API keys (`Authorization: Bearer`), `WHCC-API-Version: 2026-10`, `GET /v1/fulfillment/account` startup probe, `configured-products` → `submissions/calculate` quotes, async `202` `submissions`, and two-step token cancellation (`cancel-actions` → `cancellation`). Starter SKUs in [`../../presets/whcc-us-standard.v1.json`](../../presets/whcc-us-standard.v1.json) are verified against the live staging catalog.
 
 ## Quick Start
 
@@ -14,7 +14,7 @@ Drop-in Tier 1 DIY setup for **WHCC** (`test` sandbox and `live` production), fo
      -e LAB_PROVIDER=whcc \
      -e LAB_MODE=test \
      -e WHCC_API_KEY=<your-whcc-sandbox-bearer-token> \
-     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.1 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.3.0 --init
 
    # Or locally with Node 22+
    LAB_PROVIDER=whcc LAB_MODE=test WHCC_API_KEY=<your-whcc-sandbox-bearer-token> node ../../bin/cli.js --init
@@ -36,9 +36,9 @@ Drop-in Tier 1 DIY setup for **WHCC** (`test` sandbox and `live` production), fo
    - In **Settings → Print Sales → API Connections**, add a connection using the values printed by `--init` and click **Test** (calls signed `GET /v1/capabilities`).
    - For **`LAB_MODE=live`**, terminate **`https://`** in front of the connector via Traefik, Caddy, Nginx, or Cloudflare Tunnel (no built-in ACME/TLS).
 
-4. **Verify SKU mappings before ordering**:
+4. **Import verified SKU mappings**:
 
-   Start from [`../../presets/whcc-us-standard.v1.json`](../../presets/whcc-us-standard.v1.json), replace placeholder `productUID` values with your verified WHCC catalog UIDs, and run **Quote** in PicPeak before placing a sandbox order.
+   Start from [`../../presets/whcc-us-standard.v1.json`](../../presets/whcc-us-standard.v1.json) (`photo-print` and `fine-art-print` with `dropship_*` shipping priorities) and run **Quote** in PicPeak before placing a sandbox order.
 
 ## Optional Push Updates
 

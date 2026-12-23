@@ -19,30 +19,30 @@ const { buildWebhookEnvelope } = require('../../core/webhookRelay');
 const {
   WHCC_BASE_URLS,
   WHCC_ENV_LABELS,
+  WHCC_API_VERSION,
   getOppositeMode,
   resolveWhccBaseUrl,
   createWhccClient
 } = require('./client');
 const {
-  mapQuoteRequestToWhcc,
-  mapWhccQuoteResponseToV1,
-  mapSubmissionRequestToWhcc,
-  mapWhccOrderToSubmissionResponse,
-  mapWhccOrderToSubmissionStatusResponse,
+  normalizeWhccIdempotencyKey,
+  mapItemsToConfiguredProducts,
+  mapBasketPayloadToWhcc,
+  mapWhccCalculateResponseToV1,
+  mapWhccSubmissionToCreateResponse,
+  mapWhccSubmissionToStatusResponse,
   mapWhccError
 } = require('./mapper');
 
 const MAX_ARTWORK_BYTES = 268435456; // 256 MiB
-const WHCC_FORMATS = Object.freeze(['jpeg', 'png', 'tiff']);
-const WHCC_COLOUR_SPACES = Object.freeze(['srgb', 'adobe-rgb-1998']);
+const WHCC_FORMATS = Object.freeze(['jpeg', 'png']);
+const WHCC_COLOUR_SPACES = Object.freeze(['srgb']);
 
 /**
- * Creates a WHCC adapter implementing `AdapterInterface`.
+ * Creates a WHCC Fulfillment API (`2026-10`) adapter implementing `AdapterInterface`.
  * Never reads `process.env`; all configuration arrives via `tenantConfig`.
  *
- * ASSUMPTION: Endpoint paths (`/Catalog`, `/Order/Quote`, `/Order/Submit`, `/Order`,
- * `/Order/{id}/Cancel`) and payload fields should be verified against a live WHCC
- * sandbox account before production use.
+ * Verified against live `https://apis-stage.whcc.com/api/openapi.json` (`2026-10`).
  *
  * @param {{
  *   fetchImpl?: typeof globalThis.fetch,
@@ -66,41 +66,113 @@ function createWhccAdapter(options = {}) {
     });
   }
 
-  async function findOrderByMerchantReference(client, submissionId, apiKey) {
-    const res = await client.listOrders({ merchantReference: submissionId });
-    if (res.status === 404) {
-      return null;
-    }
+  function handleAuthOrError(res, mode, apiKey, fallbackCode = 'WHCC_ERROR') {
     if (res.status === 401 || res.status === 403) {
       throw new UnauthorizedError(
-        `WHCC authentication failed for LAB_MODE=${client.mode}`,
+        `WHCC authentication failed for LAB_MODE=${mode}`,
         'INVALID_API_KEY'
       );
     }
-    if (!res.ok) {
-      const mapped = mapWhccError(res.status, res.json, {
-        fallbackCode: 'WHCC_ERROR',
-        fallbackText: res.text,
-        apiKey
+    const mapped = mapWhccError(res.status, res.json, {
+      fallbackCode,
+      fallbackText: res.text,
+      apiKey
+    });
+    return mapped;
+  }
+
+  async function buildConfiguredProducts(client, tenantConfig, items, { resolvedArtwork = null, includeImages = false, rejectStatus = 422 } = {}) {
+    const cpPayload = mapItemsToConfiguredProducts(items, { resolvedArtwork, includeImages });
+    const cpRes = await client.createConfiguredProducts(cpPayload);
+    if (cpRes.status === 401 || cpRes.status === 403) {
+      throw new UnauthorizedError(
+        `WHCC authentication failed for LAB_MODE=${tenantConfig.mode}`,
+        'INVALID_API_KEY'
+      );
+    }
+    if (cpRes.status === 400 || cpRes.status === 404 || cpRes.status === 422) {
+      const mapped = mapWhccError(cpRes.status, cpRes.json, {
+        fallbackCode: 'UNKNOWN_SKU',
+        fallbackText: cpRes.text,
+        apiKey: tenantConfig.apiKey
       });
+      if (rejectStatus === 'return_rejection') {
+        return { ok: false, mapped };
+      }
+      throw new ConnectorError(mapped.message, rejectStatus, mapped.code);
+    }
+    if (!cpRes.ok) {
+      const mapped = handleAuthOrError(cpRes, tenantConfig.mode, tenantConfig.apiKey);
       throw new ConnectorError(mapped.message, 502, mapped.code);
     }
-    const orders = Array.isArray(res.json?.orders) ? res.json.orders : [];
-    const exact = orders.find((o) => o && o.merchantReference === submissionId);
-    return exact || null;
+
+    const cpItems = Array.isArray(cpRes.json?.items) ? cpRes.json.items : [];
+    if (cpItems.length !== items.length) {
+      throw new ConnectorError(
+        'WHCC configured-products returned an unexpected number of items',
+        502,
+        'WHCC_INVALID_RESPONSE'
+      );
+    }
+    const ids = cpItems.map((entry) => entry?.configuredProductId).filter(Boolean);
+    if (ids.length !== items.length) {
+      throw new ConnectorError(
+        'WHCC configured-products response is missing configuredProductId',
+        502,
+        'WHCC_INVALID_RESPONSE'
+      );
+    }
+    return { ok: true, configuredProductIds: ids };
+  }
+
+  async function findSubmissionByReference(client, submissionId, mode, apiKey) {
+    const res = await client.listSubmissions({ reference: submissionId, limit: 25 });
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) {
+      const mapped = handleAuthOrError(res, mode, apiKey);
+      throw new ConnectorError(mapped.message, 502, mapped.code);
+    }
+    const submissions = Array.isArray(res.json?.submissions) ? res.json.submissions : [];
+    const exact = submissions.find((s) => s && s.reference === submissionId);
+    if (!exact) {
+      return null;
+    }
+    if (exact.id) {
+      const detailRes = await client.getSubmissionById(String(exact.id));
+      if (detailRes.ok && detailRes.json) {
+        return detailRes.json;
+      }
+    }
+    return exact;
+  }
+
+  async function fetchOrderDetails(client, submission) {
+    const details = new Map();
+    const orders = Array.isArray(submission?.orders) ? submission.orders : [];
+    for (const order of orders) {
+      const orderId = order?.id;
+      if (!orderId) continue;
+      const res = await client.getOrderById(String(orderId));
+      if (res.ok && res.json) {
+        details.set(String(orderId), res.json.order || res.json);
+      }
+    }
+    return details;
   }
 
   const adapter = {
     provider: 'whcc',
 
     /**
-     * Read-only probe verifying `tenantConfig.apiKey` belongs to `tenantConfig.mode`.
-     * On 401/403, probes the opposite WHCC environment so a swapped sandbox/live
-     * token aborts startup with `MODE_MISMATCH`.
+     * Read-only probe calling `GET /v1/fulfillment/account`.
+     * On `401/403`, probes the opposite WHCC environment so a swapped staging/live
+     * `sk_` key aborts startup with `MODE_MISMATCH`.
      */
     async verifyModeAndAuth(tenantConfig, probeOptions = {}) {
       const client = buildClient(tenantConfig);
-      const res = await client.probeCatalog();
+      const res = await client.getAccount();
       if (res.ok) {
         return { ok: true, mode: tenantConfig.mode, baseUrl: client.baseUrl };
       }
@@ -118,7 +190,7 @@ function createWhccAdapter(options = {}) {
             oppositeUrl
           );
           try {
-            const oppositeRes = await oppositeClient.probeCatalog();
+            const oppositeRes = await oppositeClient.getAccount();
             if (oppositeRes.ok) {
               const host = new URL(oppositeUrl).host;
               const label = WHCC_ENV_LABELS[oppositeMode];
@@ -157,7 +229,7 @@ function createWhccAdapter(options = {}) {
         contractVersion: CONTRACT_VERSION,
         mode: tenantConfig.mode,
         providerLabel: 'WHCC',
-        connectorVersion: '0.2.0',
+        connectorVersion: '0.3.0',
         capabilities: {
           quote: true,
           cancel: true,
@@ -174,7 +246,16 @@ function createWhccAdapter(options = {}) {
 
     async createQuote(tenantConfig, quoteReq) {
       const client = buildClient(tenantConfig);
-      const res = await client.createQuote(mapQuoteRequestToWhcc(quoteReq));
+      const cp = await buildConfiguredProducts(client, tenantConfig, quoteReq.items, {
+        includeImages: false,
+        rejectStatus: 422
+      });
+
+      const calcPayload = mapBasketPayloadToWhcc({
+        req: quoteReq,
+        configuredProductIds: cp.configuredProductIds
+      });
+      const res = await client.calculateSubmission(calcPayload);
 
       if (res.status === 401 || res.status === 403) {
         throw new UnauthorizedError(
@@ -191,27 +272,44 @@ function createWhccAdapter(options = {}) {
         throw new ConnectorError(mapped.message, 422, mapped.code);
       }
       if (!res.ok) {
-        const mapped = mapWhccError(res.status, res.json, {
-          fallbackCode: 'WHCC_ERROR',
-          fallbackText: res.text,
-          apiKey: tenantConfig.apiKey
-        });
+        const mapped = handleAuthOrError(res, tenantConfig.mode, tenantConfig.apiKey);
         throw new ConnectorError(mapped.message, 502, mapped.code);
       }
 
-      return mapWhccQuoteResponseToV1(res.json, quoteReq, {
+      return mapWhccCalculateResponseToV1(res.json, quoteReq, {
         mode: tenantConfig.mode,
-        nowMs: nowFn()
+        nowMs: nowFn(),
+        apiKey: tenantConfig.apiKey
       });
     },
 
     async createSubmission(tenantConfig, submissionReq, ctx = {}) {
       const client = buildClient(tenantConfig);
-      const payload = mapSubmissionRequestToWhcc(submissionReq, {
-        idempotencyKey: ctx.idempotencyKey,
-        resolvedArtwork: ctx.resolvedArtwork || null
+      const cp = await buildConfiguredProducts(client, tenantConfig, submissionReq.items, {
+        resolvedArtwork: ctx.resolvedArtwork || null,
+        includeImages: true,
+        rejectStatus: 'return_rejection'
       });
-      const res = await client.createOrder(payload, { idempotencyKey: payload.idempotencyKey });
+      if (!cp.ok) {
+        return {
+          contractVersion: CONTRACT_VERSION,
+          mode: tenantConfig.mode,
+          submissionId: submissionReq.submissionId,
+          status: 'rejected',
+          externalOrders: [],
+          rejectionCode: cp.mapped.code,
+          rejectionMessage: cp.mapped.message
+        };
+      }
+
+      const submitPayload = mapBasketPayloadToWhcc({
+        req: submissionReq,
+        configuredProductIds: cp.configuredProductIds
+      });
+      const idempotencyKey = ctx.idempotencyKey
+        ? normalizeWhccIdempotencyKey(ctx.idempotencyKey)
+        : undefined;
+      const res = await client.createSubmission(submitPayload, { idempotencyKey });
 
       if (res.status === 401 || res.status === 403) {
         throw new UnauthorizedError(
@@ -219,7 +317,6 @@ function createWhccAdapter(options = {}) {
           'INVALID_API_KEY'
         );
       }
-
       if (res.status === 400 || res.status === 422) {
         const mapped = mapWhccError(res.status, res.json, {
           fallbackCode: 'SUBMISSION_REJECTED',
@@ -236,18 +333,12 @@ function createWhccAdapter(options = {}) {
           rejectionMessage: mapped.message
         };
       }
-
       if (!res.ok) {
-        const mapped = mapWhccError(res.status, res.json, {
-          fallbackCode: 'WHCC_ERROR',
-          fallbackText: res.text,
-          apiKey: tenantConfig.apiKey
-        });
+        const mapped = handleAuthOrError(res, tenantConfig.mode, tenantConfig.apiKey);
         throw new ConnectorError(mapped.message, 502, mapped.code);
       }
 
-      const order = res.json?.order || res.json;
-      return mapWhccOrderToSubmissionResponse(order, {
+      return mapWhccSubmissionToCreateResponse(res.json, {
         mode: tenantConfig.mode,
         submissionId: submissionReq.submissionId,
         apiKey: tenantConfig.apiKey
@@ -256,105 +347,159 @@ function createWhccAdapter(options = {}) {
 
     async getSubmission(tenantConfig, submissionId) {
       const client = buildClient(tenantConfig);
-      const order = await findOrderByMerchantReference(client, submissionId, tenantConfig.apiKey);
-      if (!order) {
+      const submission = await findSubmissionByReference(
+        client,
+        submissionId,
+        tenantConfig.mode,
+        tenantConfig.apiKey
+      );
+      if (!submission) {
         return null;
       }
-      return mapWhccOrderToSubmissionStatusResponse(order, {
+      const orderDetailsById = await fetchOrderDetails(client, submission);
+      return mapWhccSubmissionToStatusResponse(submission, {
         mode: tenantConfig.mode,
         submissionId,
+        orderDetailsById,
         nowIso: new Date(nowFn()).toISOString(),
         apiKey: tenantConfig.apiKey
       });
     },
 
-    async cancelSubmission(tenantConfig, submissionId, cancelReq = {}) {
+    /**
+     * Two-step WHCC `2026-10` cancellation:
+     * 1) `POST /v1/fulfillment/orders/{id}/cancel-actions` checks `cancelEligibility`
+     *    and mints a 300s single-use `cancelToken`.
+     * 2) `POST /v1/fulfillment/orders/{id}/cancellation` redeems `{ cancelToken }`.
+     */
+    async cancelSubmission(tenantConfig, submissionId) {
       const client = buildClient(tenantConfig);
-      const order = await findOrderByMerchantReference(client, submissionId, tenantConfig.apiKey);
-      const orderId = String(order?.orderId || order?.confirmationId || '');
-      if (!order || !orderId) {
+      const submission = await findSubmissionByReference(
+        client,
+        submissionId,
+        tenantConfig.mode,
+        tenantConfig.apiKey
+      );
+      if (!submission) {
         throw new NotFoundError(`Submission "${submissionId}" was not found`);
       }
 
-      const statusLower = String(order.status || '').toLowerCase();
-      if (statusLower === 'cancelled' || statusLower === 'canceled') {
+      const subStatus = String(submission.status || '').toLowerCase();
+      const orders = Array.isArray(submission.orders) ? submission.orders : [];
+      if (subStatus === 'canceled' || subStatus === 'cancelled') {
         return {
           contractVersion: CONTRACT_VERSION,
           mode: tenantConfig.mode,
           submissionId,
           status: 'cancelled',
-          affectedExternalOrders: [orderId]
+          affectedExternalOrders: orders.map((o) => String(o.id)).filter(Boolean)
         };
       }
-
-      const hasPackages = Array.isArray(order.packages) && order.packages.length > 0;
-      if (order.canCancel === false || statusLower === 'shipped' || statusLower === 'complete' || hasPackages) {
-        const reason =
-          statusLower === 'shipped' || statusLower === 'complete' || hasPackages
-            ? 'Order has already shipped or completed production'
-            : 'Cancellation is no longer available for this WHCC order';
+      if (orders.length === 0) {
         return {
           contractVersion: CONTRACT_VERSION,
           mode: tenantConfig.mode,
           submissionId,
           status: 'refused',
-          reason,
+          reason: 'WHCC has not assigned fulfillment order(s) to this submission yet',
           affectedExternalOrders: []
         };
       }
 
-      const res = await client.cancelOrder(orderId, cancelReq.reason || '');
-      if (res.status === 401 || res.status === 403) {
-        throw new UnauthorizedError(
-          `WHCC authentication failed for LAB_MODE=${tenantConfig.mode}`,
-          'INVALID_API_KEY'
-        );
+      const cancelledIds = [];
+      const pendingIds = [];
+      const refusedReasons = [];
+
+      for (const order of orders) {
+        const orderId = String(order?.id || '');
+        if (!orderId) continue;
+
+        const actionRes = await client.mintCancelAction(orderId);
+        if (actionRes.status === 401 || actionRes.status === 403) {
+          throw new UnauthorizedError(
+            `WHCC authentication failed for LAB_MODE=${tenantConfig.mode}`,
+            'INVALID_API_KEY'
+          );
+        }
+        if (actionRes.status === 400 || actionRes.status === 409 || actionRes.status === 422) {
+          const mapped = mapWhccError(actionRes.status, actionRes.json, {
+            fallbackCode: 'CANCEL_REFUSED',
+            fallbackText: actionRes.text,
+            apiKey: tenantConfig.apiKey
+          });
+          refusedReasons.push(mapped.message);
+          continue;
+        }
+        if (!actionRes.ok) {
+          const mapped = handleAuthOrError(actionRes, tenantConfig.mode, tenantConfig.apiKey);
+          throw new ConnectorError(mapped.message, 502, mapped.code);
+        }
+
+        const eligibility = actionRes.json?.cancelEligibility;
+        const cancelToken = actionRes.json?.token;
+        if (!eligibility?.eligible || !cancelToken) {
+          refusedReasons.push(
+            eligibility?.reason
+              ? `Order ${orderId} cannot be cancelled (${eligibility.reason})`
+              : `Order ${orderId} is not eligible for cancellation`
+          );
+          continue;
+        }
+
+        const cancelRes = await client.cancelOrder(orderId, cancelToken);
+        if (cancelRes.status === 401 || cancelRes.status === 403) {
+          throw new UnauthorizedError(
+            `WHCC authentication failed for LAB_MODE=${tenantConfig.mode}`,
+            'INVALID_API_KEY'
+          );
+        }
+        if (cancelRes.status === 400 || cancelRes.status === 409 || cancelRes.status === 422) {
+          const mapped = mapWhccError(cancelRes.status, cancelRes.json, {
+            fallbackCode: 'CANCEL_REFUSED',
+            fallbackText: cancelRes.text,
+            apiKey: tenantConfig.apiKey
+          });
+          refusedReasons.push(mapped.message);
+          continue;
+        }
+        if (!cancelRes.ok) {
+          const mapped = handleAuthOrError(cancelRes, tenantConfig.mode, tenantConfig.apiKey);
+          throw new ConnectorError(mapped.message, 502, mapped.code);
+        }
+
+        const outcome = String(cancelRes.json?.outcome || '').toLowerCase();
+        if (outcome.includes('cancel') && !outcome.includes('pending') && !outcome.includes('request')) {
+          cancelledIds.push(orderId);
+        } else {
+          pendingIds.push(orderId);
+        }
       }
-      if (res.status === 400 || res.status === 409 || res.status === 422) {
-        const mapped = mapWhccError(res.status, res.json, {
-          fallbackCode: 'CANCEL_REFUSED',
-          fallbackText: res.text,
-          apiKey: tenantConfig.apiKey
-        });
+
+      if (cancelledIds.length === 0 && pendingIds.length === 0) {
         return {
           contractVersion: CONTRACT_VERSION,
           mode: tenantConfig.mode,
           submissionId,
           status: 'refused',
-          reason: mapped.message,
+          reason: (refusedReasons.join('; ') || 'Cancellation refused by WHCC').slice(0, 500),
           affectedExternalOrders: []
         };
       }
-      if (!res.ok) {
-        const mapped = mapWhccError(res.status, res.json, {
-          fallbackCode: 'WHCC_ERROR',
-          fallbackText: res.text,
-          apiKey: tenantConfig.apiKey
-        });
-        throw new ConnectorError(mapped.message, 502, mapped.code);
-      }
-
-      const updatedOrder = res.json?.order || res.json || {};
-      const updatedStatus = String(updatedOrder.status || '').toLowerCase();
-      const status =
-        updatedStatus === 'cancelled' || updatedStatus === 'canceled'
-          ? 'cancelled'
-          : 'cancel_pending';
 
       return {
         contractVersion: CONTRACT_VERSION,
         mode: tenantConfig.mode,
         submissionId,
-        status,
-        affectedExternalOrders: [orderId]
+        status: pendingIds.length > 0 ? 'cancel_pending' : 'cancelled',
+        affectedExternalOrders: [...cancelledIds, ...pendingIds]
       };
     },
 
     /**
-     * Zero-trust WHCC inbound webhook verification:
-     * Ignores status fields inside the inbound callback body, extracts the order ID
-     * (`OrderId` / `orderId`), fetches authoritative state via `GET /Order/{id}`,
-     * validates `merchantReference` is a PicPeak UUID, and returns `WebhookEventEnvelope[]`.
+     * Zero-trust WHCC `2026-10` inbound webhook verification:
+     * Ignores status fields inside the inbound callback body, extracts `submissionId`
+     * (or `orderId` -> `GET /v1/fulfillment/orders/{id}`), fetches authoritative state,
+     * verifies `reference` is a PicPeak submission UUID, and emits `WebhookEventEnvelope[]`.
      */
     async parseAndVerifyInboundWebhook(tenantConfig, { rawBody }) {
       if (!tenantConfig.connectionId) {
@@ -373,58 +518,77 @@ function createWhccAdapter(options = {}) {
         throw new ValidationError('Inbound WHCC webhook body must be a JSON object');
       }
 
+      const client = buildClient(tenantConfig);
+      const submissionRef =
+        (typeof event.submissionId === 'string' && event.submissionId.trim()) ||
+        (typeof event.data?.submissionId === 'string' && event.data.submissionId.trim()) ||
+        null;
       const orderId =
         (typeof event.orderId === 'string' && event.orderId.trim()) ||
-        (typeof event.OrderId === 'string' && event.OrderId.trim()) ||
-        (typeof event.ConfirmationID === 'string' && event.ConfirmationID.trim()) ||
+        (typeof event.data?.orderId === 'string' && event.data.orderId.trim()) ||
         null;
-      if (!orderId) {
-        throw new ValidationError('Inbound WHCC webhook missing order identifier (orderId)');
+
+      if (!submissionRef && !orderId) {
+        throw new ValidationError('Inbound WHCC webhook missing submissionId or orderId');
       }
 
-      const client = buildClient(tenantConfig);
-      const res = await client.getOrderById(orderId);
-      if (res.status === 404) {
+      let submission = null;
+      let orderDetailsById = new Map();
+
+      if (submissionRef) {
+        const subRes = await client.getSubmissionById(submissionRef);
+        if (subRes.status === 404) return [];
+        if (!subRes.ok) {
+          const mapped = handleAuthOrError(subRes, tenantConfig.mode, tenantConfig.apiKey);
+          throw new ConnectorError(mapped.message, 502, mapped.code);
+        }
+        submission = subRes.json;
+        orderDetailsById = await fetchOrderDetails(client, submission);
+      } else {
+        const orderRes = await client.getOrderById(orderId);
+        if (orderRes.status === 404) return [];
+        if (!orderRes.ok) {
+          const mapped = handleAuthOrError(orderRes, tenantConfig.mode, tenantConfig.apiKey);
+          throw new ConnectorError(mapped.message, 502, mapped.code);
+        }
+        const order = orderRes.json?.order || orderRes.json;
+        if (typeof order?.reference !== 'string' || !UUID_RE.test(order.reference)) {
+          return [];
+        }
+        orderDetailsById.set(String(order.id || orderId), order);
+        submission = {
+          id: order.entry || order.id || orderId,
+          reference: order.reference,
+          status: order.status || 'placed',
+          updatedAt: order.statusAt || order.createdAt,
+          orders: [order],
+          items: []
+        };
+      }
+
+      const picpeakSubmissionId = submission?.reference;
+      if (typeof picpeakSubmissionId !== 'string' || !UUID_RE.test(picpeakSubmissionId)) {
         return [];
       }
-      if (res.status === 401 || res.status === 403) {
-        throw new UnauthorizedError(
-          `WHCC authentication failed for LAB_MODE=${tenantConfig.mode}`,
-          'INVALID_API_KEY'
-        );
-      }
-      if (!res.ok) {
-        const mapped = mapWhccError(res.status, res.json, {
-          fallbackCode: 'WHCC_ERROR',
-          fallbackText: res.text,
-          apiKey: tenantConfig.apiKey
-        });
-        throw new ConnectorError(mapped.message, 502, mapped.code);
-      }
 
-      const order = res.json?.order || res.json;
-      const merchantReference = order?.merchantReference;
-      if (typeof merchantReference !== 'string' || !UUID_RE.test(merchantReference)) {
-        return [];
-      }
-
-      const statusResponse = mapWhccOrderToSubmissionStatusResponse(order, {
+      const statusResponse = mapWhccSubmissionToStatusResponse(submission, {
         mode: tenantConfig.mode,
-        submissionId: merchantReference,
+        submissionId: picpeakSubmissionId,
+        orderDetailsById,
         nowIso: new Date(nowFn()).toISOString(),
         apiKey: tenantConfig.apiKey
       });
 
-      const eventId = typeof event.eventId === 'string' && event.eventId.trim()
-        ? event.eventId.trim()
-        : undefined;
+      const eventId = typeof event.id === 'string' && event.id.trim()
+        ? event.id.trim()
+        : (typeof event.eventId === 'string' && event.eventId.trim() ? event.eventId.trim() : undefined);
       const occurredAt = typeof event.timestamp === 'string' && Number.isFinite(Date.parse(event.timestamp))
         ? new Date(Date.parse(event.timestamp)).toISOString()
         : undefined;
 
       const envelope = buildWebhookEnvelope({
         tenantConfig,
-        submissionId: merchantReference,
+        submissionId: picpeakSubmissionId,
         eventId,
         occurredAt,
         statusResponse
@@ -437,8 +601,8 @@ function createWhccAdapter(options = {}) {
 }
 
 /**
- * Fetches recent WHCC orders for the optional NAT-friendly status poller.
- * Only returns orders whose `merchantReference` is a valid PicPeak submission UUID.
+ * Fetches recent WHCC submissions for the optional NAT-friendly status poller.
+ * Only returns submissions whose `reference` is a valid PicPeak submission UUID.
  */
 async function listWhccSubmissionStatuses(tenantConfig, options = {}) {
   const client = createWhccClient({
@@ -449,7 +613,7 @@ async function listWhccSubmissionStatuses(tenantConfig, options = {}) {
     maxResponseBytes: options.maxResponseBytes,
     fetchImpl: options.fetchImpl
   });
-  const res = await client.listOrders({ limit: options.limit ?? 100 });
+  const res = await client.listSubmissions({ limit: options.limit ?? 100 });
   if (!res.ok) {
     const mapped = mapWhccError(res.status, res.json, {
       fallbackCode: 'WHCC_ERROR',
@@ -458,17 +622,17 @@ async function listWhccSubmissionStatuses(tenantConfig, options = {}) {
     });
     throw new ConnectorError(`WHCC status poll failed: ${mapped.message}`, 502, mapped.code);
   }
-  const orders = Array.isArray(res.json?.orders) ? res.json.orders : [];
+  const submissions = Array.isArray(res.json?.submissions) ? res.json.submissions : [];
   const nowIso = new Date((options.now || (() => Date.now()))()).toISOString();
   const statuses = [];
-  for (const order of orders) {
-    if (typeof order?.merchantReference !== 'string' || !UUID_RE.test(order.merchantReference)) {
+  for (const sub of submissions) {
+    if (typeof sub?.reference !== 'string' || !UUID_RE.test(sub.reference)) {
       continue;
     }
     statuses.push(
-      mapWhccOrderToSubmissionStatusResponse(order, {
+      mapWhccSubmissionToStatusResponse(sub, {
         mode: tenantConfig.mode,
-        submissionId: order.merchantReference,
+        submissionId: sub.reference,
         nowIso,
         apiKey: tenantConfig.apiKey
       })
@@ -481,6 +645,7 @@ const whccAdapter = createWhccAdapter();
 
 module.exports = {
   WHCC_BASE_URLS,
+  WHCC_API_VERSION,
   createWhccAdapter,
   listWhccSubmissionStatuses,
   whccAdapter

@@ -4,16 +4,18 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   WHCC_BASE_URLS,
+  WHCC_API_VERSION,
   resolveWhccBaseUrl,
   createWhccClient
 } = require('../../src/adapters/whcc/client');
 const { ConfigurationError, ConnectorError } = require('../../src/contract/errors');
 
-test('resolveWhccBaseUrl pins sandbox/live and enforces override guardrails', () => {
-  assert.equal(resolveWhccBaseUrl('test'), 'https://sandbox.apps.whcc.com/api');
-  assert.equal(resolveWhccBaseUrl('live'), 'https://apps.whcc.com/api');
-  assert.equal(WHCC_BASE_URLS.test, 'https://sandbox.apps.whcc.com/api');
-  assert.equal(WHCC_BASE_URLS.live, 'https://apps.whcc.com/api');
+test('resolveWhccBaseUrl pins sandbox/live 2026-10 hosts and enforces override guardrails', () => {
+  assert.equal(resolveWhccBaseUrl('test'), 'https://apis-stage.whcc.com/api');
+  assert.equal(resolveWhccBaseUrl('live'), 'https://apis.whcc.com/api');
+  assert.equal(WHCC_BASE_URLS.test, 'https://apis-stage.whcc.com/api');
+  assert.equal(WHCC_BASE_URLS.live, 'https://apis.whcc.com/api');
+  assert.equal(WHCC_API_VERSION, '2026-10');
 
   assert.equal(resolveWhccBaseUrl('test', 'http://127.0.0.1:9999/api/'), 'http://127.0.0.1:9999/api');
   assert.equal(resolveWhccBaseUrl('test', 'http://localhost:9999/api'), 'http://localhost:9999/api');
@@ -22,13 +24,13 @@ test('resolveWhccBaseUrl pins sandbox/live and enforces override guardrails', ()
   assert.throws(() => resolveWhccBaseUrl('test', 'http://mock.internal/api'), /loopback/);
   assert.throws(() => resolveWhccBaseUrl('test', 'https://mock.example/api?foo=1'), /query/);
   assert.throws(() => resolveWhccBaseUrl('test', 'https://mock.example/api#hash'), /fragment/);
-  assert.throws(() => resolveWhccBaseUrl('test', 'https://apps.whcc.com/api'), /cross-pin/);
-  assert.throws(() => resolveWhccBaseUrl('live', 'https://sandbox.apps.whcc.com/api'), /cross-pin/);
+  assert.throws(() => resolveWhccBaseUrl('test', 'https://apis.whcc.com/api'), /cross-pin/);
+  assert.throws(() => resolveWhccBaseUrl('live', 'https://apis-stage.whcc.com/api'), /cross-pin/);
 });
 
-test('createWhccClient sends Bearer token, cancels 3xx redirects, and redacts token before slicing', async () => {
-  const token = 'WHCC-SUPER-SECRET-TOKEN-999';
-  let capturedAuth = null;
+test('createWhccClient sends Bearer token + WHCC-API-Version, cancels 3xx, and redacts token before slicing', async () => {
+  const token = 'sk_WHCC-SUPER-SECRET-TOKEN-999';
+  let capturedHeaders = null;
   let capturedRedirect = null;
   let cancelled = false;
 
@@ -36,17 +38,18 @@ test('createWhccClient sends Bearer token, cancels 3xx redirects, and redacts to
     mode: 'test',
     apiKey: token,
     fetchImpl: async (_url, opts) => {
-      capturedAuth = opts.headers.authorization;
+      capturedHeaders = opts.headers;
       capturedRedirect = opts.redirect;
-      return new Response(JSON.stringify({ products: [] }), {
+      return new Response(JSON.stringify({ accountId: 'whcc_123' }), {
         status: 200,
         headers: { 'content-type': 'application/json' }
       });
     }
   });
-  const ok = await okClient.probeCatalog();
+  const ok = await okClient.getAccount();
   assert.equal(ok.ok, true);
-  assert.equal(capturedAuth, `Bearer ${token}`);
+  assert.equal(capturedHeaders.authorization, `Bearer ${token}`);
+  assert.equal(capturedHeaders['whcc-api-version'], '2026-10');
   assert.equal(capturedRedirect, 'manual');
 
   const redirectClient = createWhccClient({
@@ -58,7 +61,7 @@ test('createWhccClient sends Bearer token, cancels 3xx redirects, and redacts to
     })
   });
   await assert.rejects(
-    () => redirectClient.probeCatalog(),
+    () => redirectClient.getAccount(),
     (err) => err instanceof ConnectorError && err.code === 'WHCC_REDIRECT_REJECTED'
   );
   assert.equal(cancelled, true);
@@ -68,18 +71,17 @@ test('createWhccClient sends Bearer token, cancels 3xx redirects, and redacts to
     apiKey: token,
     fetchImpl: async () => new Response(`${'x'.repeat(495)}${token}end`, { status: 500 })
   });
-  const res = await redactClient.probeCatalog();
+  const res = await redactClient.getAccount();
   assert.equal(res.text.includes('WHCC-SUPER-SECRET'), false);
   assert.ok(res.text.length <= 500);
 });
 
 test('createWhccClient enforces timeout across both headers and body read', async () => {
-  // Production client timers call .unref(), so keep the event loop alive while fake fetch waits on signal.
   const keepAlive = setInterval(() => {}, 50);
   try {
     const bodyTimeoutClient = createWhccClient({
       mode: 'test',
-      apiKey: 'whcc-token',
+      apiKey: 'sk_test_timeout',
       timeoutMs: 250,
       fetchImpl: async (_url, opts) => {
         const body = new ReadableStream({
@@ -91,7 +93,7 @@ test('createWhccClient enforces timeout across both headers and body read', asyn
       }
     });
     await assert.rejects(
-      () => bodyTimeoutClient.probeCatalog(),
+      () => bodyTimeoutClient.getAccount(),
       (err) => err instanceof ConnectorError && err.code === 'WHCC_TIMEOUT' && err.statusCode === 504
     );
   } finally {
@@ -102,7 +104,7 @@ test('createWhccClient enforces timeout across both headers and body read', asyn
 test('createWhccClient enforces response byte cap and rejects invalid JSON on 2xx', async () => {
   const oversizedClient = createWhccClient({
     mode: 'test',
-    apiKey: 'whcc-token',
+    apiKey: 'sk_test_cap',
     maxResponseBytes: 1024,
     fetchImpl: async () => new Response('x'.repeat(2048), {
       status: 200,
@@ -110,20 +112,20 @@ test('createWhccClient enforces response byte cap and rejects invalid JSON on 2x
     })
   });
   await assert.rejects(
-    () => oversizedClient.probeCatalog(),
+    () => oversizedClient.getAccount(),
     (err) => err instanceof ConnectorError && err.code === 'WHCC_RESPONSE_TOO_LARGE' && err.statusCode === 502
   );
 
   const badJsonClient = createWhccClient({
     mode: 'test',
-    apiKey: 'whcc-token',
+    apiKey: 'sk_test_badjson',
     fetchImpl: async () => new Response('{not-json', {
       status: 200,
       headers: { 'content-type': 'application/json' }
     })
   });
   await assert.rejects(
-    () => badJsonClient.probeCatalog(),
+    () => badJsonClient.getAccount(),
     (err) => err instanceof ConnectorError && err.code === 'WHCC_INVALID_RESPONSE' && err.statusCode === 502
   );
 });

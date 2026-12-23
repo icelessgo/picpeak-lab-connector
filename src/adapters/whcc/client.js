@@ -4,13 +4,12 @@ const { ConnectorError, ConfigurationError } = require('../../contract/errors');
 const { MODES } = require('../../contract/schema');
 
 /**
- * WHCC Order Submit API base URLs (pinned strictly by `LAB_MODE`).
- * ASSUMPTION: Verify exact sandbox/live hostnames and base path prefix against
- * your live WHCC developer portal credentials before production use.
+ * Official WHCC Fulfillment API (`2026-10`) base URLs (pinned strictly by `LAB_MODE`).
+ * Verified against live `GET /api/openapi.json` and `GET /api/v1/fulfillment/account`.
  */
 const WHCC_BASE_URLS = Object.freeze({
-  test: 'https://sandbox.apps.whcc.com/api',
-  live: 'https://apps.whcc.com/api'
+  test: 'https://apis-stage.whcc.com/api',
+  live: 'https://apis.whcc.com/api'
 });
 
 const WHCC_ENV_LABELS = Object.freeze({
@@ -18,6 +17,7 @@ const WHCC_ENV_LABELS = Object.freeze({
   live: 'LIVE'
 });
 
+const WHCC_API_VERSION = '2026-10';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -112,11 +112,10 @@ async function readResponseWithCap(response, maxBytes) {
 }
 
 /**
- * Thin native-`fetch` WHCC client.
- * - Pins `mode === 'test'` to `https://sandbox.apps.whcc.com/api`
- * - Pins `mode === 'live'` to `https://apps.whcc.com/api`
- * - Sends pre-issued bearer token via `Authorization: Bearer <token>`
- *   (ASSUMPTION: WHCC ConsumerKey/ConsumerSecret token exchange is not yet performed)
+ * Thin native-`fetch` WHCC Fulfillment API (`2026-10`) client.
+ * - Pins `mode === 'test'` to `https://apis-stage.whcc.com/api`
+ * - Pins `mode === 'live'` to `https://apis.whcc.com/api`
+ * - Sends `Authorization: Bearer <sk_...>` and `WHCC-API-Version: 2026-10`
  * - Rejects redirects (`redirect: 'manual'`), enforces bounded timeout covering
  *   both headers and body read, enforces 2 MiB response cap, and redacts secrets.
  *
@@ -124,6 +123,7 @@ async function readResponseWithCap(response, maxBytes) {
  *   mode: 'test'|'live',
  *   apiKey: string,
  *   baseUrlOverride?: string|null,
+ *   apiVersion?: string,
  *   timeoutMs?: number,
  *   maxResponseBytes?: number,
  *   fetchImpl?: typeof globalThis.fetch
@@ -133,13 +133,14 @@ function createWhccClient({
   mode,
   apiKey,
   baseUrlOverride = null,
+  apiVersion = WHCC_API_VERSION,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
   fetchImpl = globalThis.fetch
 }) {
   const baseUrl = resolveWhccBaseUrl(mode, baseUrlOverride);
   if (typeof apiKey !== 'string' || apiKey.trim().length === 0) {
-    throw new ConfigurationError('WHCC API bearer token is required', 'MISSING_API_KEY');
+    throw new ConfigurationError('WHCC API key is required', 'MISSING_API_KEY');
   }
   if (typeof fetchImpl !== 'function') {
     throw new ConfigurationError('Native fetch implementation is unavailable');
@@ -163,6 +164,7 @@ function createWhccClient({
     const headers = {
       accept: 'application/json',
       authorization: `Bearer ${cleanToken}`,
+      'whcc-api-version': apiVersion,
       ...extraHeaders
     };
     let encodedBody;
@@ -240,25 +242,46 @@ function createWhccClient({
   return {
     baseUrl,
     mode,
-    probeCatalog() {
-      return request('GET', '/Catalog');
+    apiVersion,
+    getAccount() {
+      return request('GET', '/v1/fulfillment/account');
     },
-    listOrders({ merchantReference, limit } = {}) {
-      return request('GET', '/Order', { query: { merchantReference, limit } });
+    getProduct(ref) {
+      return request('GET', `/v1/catalog/products/${encodeURIComponent(ref)}`);
+    },
+    createConfiguredProducts(payload) {
+      return request('POST', '/v1/commerce/configured-products', { body: payload });
+    },
+    getConfiguredProducts(ids) {
+      return request('GET', '/v1/commerce/configured-products', {
+        query: { ids: Array.isArray(ids) ? ids.join(',') : ids }
+      });
+    },
+    calculateSubmission(payload, { idempotencyKey } = {}) {
+      const headers = idempotencyKey ? { 'idempotency-key': idempotencyKey } : {};
+      return request('POST', '/v1/commerce/submissions/calculate', { body: payload, headers });
+    },
+    createSubmission(payload, { idempotencyKey } = {}) {
+      const headers = idempotencyKey ? { 'idempotency-key': idempotencyKey } : {};
+      return request('POST', '/v1/commerce/submissions', { body: payload, headers });
+    },
+    listSubmissions({ reference, status, limit } = {}) {
+      return request('GET', '/v1/commerce/submissions', {
+        query: { reference, status, limit }
+      });
+    },
+    getSubmissionById(submissionId) {
+      return request('GET', `/v1/commerce/submissions/${encodeURIComponent(submissionId)}`);
     },
     getOrderById(orderId) {
-      return request('GET', `/Order/${encodeURIComponent(orderId)}`);
+      return request('GET', `/v1/fulfillment/orders/${encodeURIComponent(orderId)}`);
     },
-    createQuote(payload) {
-      return request('POST', '/Order/Quote', { body: payload });
+    mintCancelAction(orderId) {
+      return request('POST', `/v1/fulfillment/orders/${encodeURIComponent(orderId)}/cancel-actions`);
     },
-    createOrder(payload, { idempotencyKey } = {}) {
-      const headers = idempotencyKey ? { 'idempotency-key': idempotencyKey } : {};
-      return request('POST', '/Order/Submit', { body: payload, headers });
-    },
-    cancelOrder(orderId, reason = '') {
-      return request('POST', `/Order/${encodeURIComponent(orderId)}/Cancel`, {
-        body: reason ? { reason } : {}
+    cancelOrder(orderId, cancelToken) {
+      return request('POST', `/v1/fulfillment/orders/${encodeURIComponent(orderId)}/cancellation`, {
+        body: { cancelToken }
       });
     }
   };
@@ -267,6 +290,7 @@ function createWhccClient({
 module.exports = {
   WHCC_BASE_URLS,
   WHCC_ENV_LABELS,
+  WHCC_API_VERSION,
   LOOPBACK_HOSTS,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_RESPONSE_BYTES,
