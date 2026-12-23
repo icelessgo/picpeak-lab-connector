@@ -9,9 +9,9 @@ const {
 } = require('../../src/tenants/singleTenantShim');
 const { createTenantResolver } = require('../../src/tenants/resolver');
 const { createResolveTenantMiddleware } = require('../../src/middleware/resolveTenant');
-const { assertAdapterInterface, NotImplementedError } = require('../../src/adapters/base');
+const { assertAdapterInterface, createNotImplementedAdapter, NotImplementedError } = require('../../src/adapters/base');
 const { createAdapterRegistry } = require('../../src/adapters/registry');
-const whccAdapter = require('../../src/adapters/whcc');
+const { whccAdapter } = require('../../src/adapters/whcc');
 const { ConfigurationError } = require('../../src/contract/errors');
 
 function baseEnv(overrides = {}) {
@@ -51,6 +51,12 @@ test('singleTenantShim enforces secret separation and ARTWORK_MODE=proxy + prodi
   // prodigi + proxy without PUBLIC_BASE_URL must fail fast.
   assert.throws(
     () => loadSingleTenantConfig(baseEnv({ ARTWORK_MODE: 'proxy' })),
+    (err) => err instanceof ConfigurationError && /PUBLIC_BASE_URL/.test(err.message)
+  );
+
+  // whcc + proxy without PUBLIC_BASE_URL must also fail fast.
+  assert.throws(
+    () => loadSingleTenantConfig(baseEnv({ LAB_PROVIDER: 'whcc', ARTWORK_MODE: 'proxy' })),
     (err) => err instanceof ConfigurationError && /PUBLIC_BASE_URL/.test(err.message)
   );
 
@@ -96,7 +102,7 @@ test('resolveTenant middleware attaches req.tenant via resolver seam', async () 
   assert.equal(req.tenant.mode, 'test');
 });
 
-test('whcc boundary stub satisfies AdapterInterface and throws NOT_IMPLEMENTED on all methods', async () => {
+test('whcc adapter satisfies AdapterInterface and createNotImplementedAdapter throws NOT_IMPLEMENTED', async () => {
   assert.doesNotThrow(() => assertAdapterInterface(whccAdapter));
   assert.equal(whccAdapter.provider, 'whcc');
 
@@ -104,6 +110,7 @@ test('whcc boundary stub satisfies AdapterInterface and throws NOT_IMPLEMENTED o
   assert.equal(registry.getAdapter('whcc'), whccAdapter);
   assert.deepEqual(registry.listProviders().sort(), ['prodigi', 'whcc']);
 
+  const stub = createNotImplementedAdapter('whcc');
   const tenant = loadSingleTenantConfig(baseEnv({ LAB_PROVIDER: 'whcc' }));
   for (const method of [
     'verifyModeAndAuth',
@@ -115,7 +122,7 @@ test('whcc boundary stub satisfies AdapterInterface and throws NOT_IMPLEMENTED o
     'parseAndVerifyInboundWebhook'
   ]) {
     await assert.rejects(
-      () => whccAdapter[method](tenant, {}),
+      () => stub[method](tenant, {}),
       (err) => err instanceof NotImplementedError && err.statusCode === 501 && err.code === 'NOT_IMPLEMENTED'
     );
   }

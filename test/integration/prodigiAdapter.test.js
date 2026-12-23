@@ -7,7 +7,7 @@ const http = require('node:http');
 const { createAppServer, runStartupProbe } = require('../../src/server');
 const { createProdigiAdapter } = require('../../src/adapters/prodigi');
 const { createAdapterRegistry } = require('../../src/adapters/registry');
-const whccAdapter = require('../../src/adapters/whcc');
+const { whccAdapter } = require('../../src/adapters/whcc');
 const { signConnectorPayload } = require('../../src/contract/hmac');
 const { ModeMismatchError, UnauthorizedError } = require('../../src/contract/errors');
 const {

@@ -3,12 +3,12 @@
 const { ConfigurationError } = require('../contract/errors');
 const { assertAdapterInterface } = require('./base');
 const { prodigiAdapter } = require('./prodigi');
-const whccAdapter = require('./whcc');
+const { whccAdapter } = require('./whcc');
 
 /**
- * Default adapter registry for Milestone 2.
+ * Default adapter registry.
  * - `prodigi`: Prodigi v4 adapter.
- * - `whcc`: boundary stub (throws `NOT_IMPLEMENTED`).
+ * - `whcc`: WHCC adapter.
  */
 function createDefaultAdapters() {
   return {

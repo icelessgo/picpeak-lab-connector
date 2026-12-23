@@ -7,7 +7,7 @@ const path = require('node:path');
 const { runInit, generateDistinctSecrets, sanitizeEnvSuffix } = require('../../bin/cli');
 const { createProdigiAdapter } = require('../../src/adapters/prodigi');
 const { createAdapterRegistry } = require('../../src/adapters/registry');
-const whccAdapter = require('../../src/adapters/whcc');
+const { whccAdapter } = require('../../src/adapters/whcc');
 const { createMockProdigiServer } = require('../mocks/mockProdigiServer');
 const { ModeMismatchError } = require('../../src/contract/errors');
 

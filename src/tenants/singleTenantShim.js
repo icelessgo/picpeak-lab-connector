@@ -4,6 +4,7 @@ const { ConfigurationError } = require('../contract/errors');
 const { MODES, UUID_RE } = require('../contract/schema');
 const { timingSafeEqualStr } = require('../contract/hmac');
 const { validateOverrideUrl } = require('../adapters/prodigi/client');
+const { validateWhccOverrideUrl } = require('../adapters/whcc/client');
 
 const SUPPORTED_PROVIDERS = Object.freeze(['prodigi', 'whcc']);
 const SUPPORTED_ARTWORK_MODES = Object.freeze(['direct', 'proxy']);
@@ -113,11 +114,11 @@ function loadSingleTenantConfig(env = process.env) {
     { httpsOnly: mode === 'live' }
   );
 
-  // Locked M1 decision #2: prodigi + ARTWORK_MODE=proxy uses zero-disk streaming
-  // and therefore requires PUBLIC_BASE_URL (S3/R2 staging is deferred).
-  if (provider === 'prodigi' && artworkMode === 'proxy' && !publicBaseUrl) {
+  // Both prodigi and whcc adapters currently rely on /artwork-proxy/:grantId in proxy mode,
+  // so fail fast if PUBLIC_BASE_URL is missing (S3/R2 staging is deferred).
+  if ((provider === 'prodigi' || provider === 'whcc') && artworkMode === 'proxy' && !publicBaseUrl) {
     throw new ConfigurationError(
-      'ARTWORK_MODE=proxy with LAB_PROVIDER=prodigi requires PUBLIC_BASE_URL for zero-disk on-demand streaming'
+      `ARTWORK_MODE=proxy with LAB_PROVIDER=${provider} requires PUBLIC_BASE_URL for zero-disk on-demand streaming`
     );
   }
 
@@ -128,10 +129,15 @@ function loadSingleTenantConfig(env = process.env) {
 
   const rawApiBaseUrlOverride = readOptionalString(env, 'API_BASE_URL_OVERRIDE');
   const apiBaseUrlOverride = rawApiBaseUrlOverride
-    ? validateOverrideUrl(rawApiBaseUrlOverride, {
-        mode: provider === 'prodigi' ? mode : null,
-        label: 'API_BASE_URL_OVERRIDE'
-      })
+    ? (provider === 'whcc'
+        ? validateWhccOverrideUrl(rawApiBaseUrlOverride, {
+            mode,
+            label: 'API_BASE_URL_OVERRIDE'
+          })
+        : validateOverrideUrl(rawApiBaseUrlOverride, {
+            mode: provider === 'prodigi' ? mode : null,
+            label: 'API_BASE_URL_OVERRIDE'
+          }))
     : null;
 
   const labWebhookToken = readOptionalString(env, 'LAB_WEBHOOK_TOKEN');

@@ -32,6 +32,7 @@ Standalone, zero-dependency companion connector service implementing **`print-la
 Ready-to-copy per-lab Docker Compose bundles live under `examples/`:
 
 - **Prodigi (`v4`)**: [`examples/prodigi/`](examples/prodigi/) (drop-in [`docker-compose.yml`](examples/prodigi/docker-compose.yml) + [quick-start](examples/prodigi/README.md)), paired with verified starter SKU preset [`presets/prodigi-eu-standard.v1.json`](presets/prodigi-eu-standard.v1.json).
+- **WHCC**: [`examples/whcc/`](examples/whcc/) (drop-in [`docker-compose.yml`](examples/whcc/docker-compose.yml) + [quick-start](examples/whcc/README.md)), paired with illustrative starter preset [`presets/whcc-us-standard.v1.json`](presets/whcc-us-standard.v1.json) (verify against a live WHCC sandbox account before production use).
 
 `examples/prodigi/` establishes the layout pattern for future lab bundles. The generic root [`docker-compose.example.yml`](docker-compose.example.yml) remains available as a minimal reference.
 
@@ -57,8 +58,8 @@ PicPeak's `connectorClient.js` enforces strict transport rules:
 
 ## Presets & Provider Adapters
 
-- Starter SKU presets live under `presets/` (`schema.json` and `prodigi-eu-standard.v1.json`). Verify exact Prodigi v4 SKUs and attributes against your live Prodigi sandbox catalog before production use.
-- **Adapters**: `prodigi` (v4) is implemented; `whcc` is a boundary stub returning `501 NOT_IMPLEMENTED`.
+- Starter SKU presets live under `presets/` (`schema.json`, `prodigi-eu-standard.v1.json`, and `whcc-us-standard.v1.json`).
+- **Adapters**: `prodigi` (v4, verified against live Prodigi sandbox) and `whcc` (implemented; verify REST paths/fields against a live WHCC sandbox account before production use).
 
 ## Testing & Conformance
 

@@ -5,8 +5,9 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const http = require('node:http');
 const { createAppServer } = require('../../src/server');
+const { createNotImplementedAdapter } = require('../../src/adapters/base');
 const { createAdapterRegistry } = require('../../src/adapters/registry');
-const whccAdapter = require('../../src/adapters/whcc');
+const { whccAdapter } = require('../../src/adapters/whcc');
 const { signConnectorPayload } = require('../../src/contract/hmac');
 const {
   CONTRACT_VERSION,
@@ -437,25 +438,33 @@ test('Adapter returning mismatched mode is rejected with 422 MODE_MISMATCH', asy
   );
 });
 
-test('whcc boundary stub returns 501 NOT_IMPLEMENTED across all v1 endpoints', async () => {
-  await withServer({ env: makeTenantEnv({ LAB_PROVIDER: 'whcc' }) }, async (baseUrl) => {
-    const id = crypto.randomUUID();
-    const responses = await Promise.all([
-      sendRequest(baseUrl, 'GET', '/v1/capabilities'),
-      sendRequest(baseUrl, 'POST', '/v1/quotes', { body: makeQuoteRequest() }),
-      sendRequest(baseUrl, 'POST', '/v1/submissions', {
-        headers: { [IDEMPOTENCY_HEADER]: 'idem-key-whcc-stub-0001' },
-        body: makeSubmissionRequest({ submissionId: id })
-      }),
-      sendRequest(baseUrl, 'GET', `/v1/submissions/${id}`),
-      sendRequest(baseUrl, 'POST', `/v1/submissions/${id}/cancel`, {
-        body: { contractVersion: CONTRACT_VERSION, mode: 'test' }
-      })
-    ]);
-
-    for (const res of responses) {
-      assert.equal(res.statusCode, 501);
-      assert.equal(validateErrorResponse(res.json).code, 'NOT_IMPLEMENTED');
-    }
+test('unimplemented adapter stub returns 501 NOT_IMPLEMENTED across all v1 endpoints', async () => {
+  const { adapter: prodigi } = createMockProdigiAdapter();
+  const stubRegistry = createAdapterRegistry({
+    prodigi,
+    whcc: createNotImplementedAdapter('whcc')
   });
+  await withServer(
+    { env: makeTenantEnv({ LAB_PROVIDER: 'whcc' }), adapterRegistry: stubRegistry },
+    async (baseUrl) => {
+      const id = crypto.randomUUID();
+      const responses = await Promise.all([
+        sendRequest(baseUrl, 'GET', '/v1/capabilities'),
+        sendRequest(baseUrl, 'POST', '/v1/quotes', { body: makeQuoteRequest() }),
+        sendRequest(baseUrl, 'POST', '/v1/submissions', {
+          headers: { [IDEMPOTENCY_HEADER]: 'idem-key-whcc-stub-0001' },
+          body: makeSubmissionRequest({ submissionId: id })
+        }),
+        sendRequest(baseUrl, 'GET', `/v1/submissions/${id}`),
+        sendRequest(baseUrl, 'POST', `/v1/submissions/${id}/cancel`, {
+          body: { contractVersion: CONTRACT_VERSION, mode: 'test' }
+        })
+      ]);
+
+      for (const res of responses) {
+        assert.equal(res.statusCode, 501);
+        assert.equal(validateErrorResponse(res.json).code, 'NOT_IMPLEMENTED');
+      }
+    }
+  );
 });

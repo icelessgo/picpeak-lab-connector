@@ -7,7 +7,7 @@ const http = require('node:http');
 const { createAppServer } = require('../../src/server');
 const { createProdigiAdapter, listProdigiSubmissionStatuses } = require('../../src/adapters/prodigi');
 const { createAdapterRegistry } = require('../../src/adapters/registry');
-const whccAdapter = require('../../src/adapters/whcc');
+const { whccAdapter } = require('../../src/adapters/whcc');
 const {
   ArtworkProxyGrantStore,
   openVerifiedArtworkStream

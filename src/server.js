@@ -19,6 +19,7 @@ const { createWebhookRelay } = require('./core/webhookRelay');
 const { createStatusPoller } = require('./core/statusPoller');
 const { createAdapterRegistry } = require('./adapters/registry');
 const { listProdigiSubmissionStatuses } = require('./adapters/prodigi');
+const { listWhccSubmissionStatuses } = require('./adapters/whcc');
 const { createConnectorV1Handler } = require('./routes/connectorV1');
 const { createArtworkProxyHandler } = require('./routes/artworkProxy');
 const { createLabWebhooksHandler } = require('./routes/labWebhooks');
@@ -219,6 +220,9 @@ async function startFromEnv() {
     fetchStatuses: async (tenant) => {
       if (tenant.provider === 'prodigi') {
         return listProdigiSubmissionStatuses(tenant);
+      }
+      if (tenant.provider === 'whcc') {
+        return listWhccSubmissionStatuses(tenant);
       }
       return [];
     }

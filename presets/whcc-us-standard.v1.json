@@ -1,0 +1,41 @@
+{
+  "$comment": "ILLUSTRATIVE starter US WHCC preset aligned with presets/schema.json (strict 1:1 externalProductCode, no SKU_ALIAS_MAP). Product UIDs, shipping codes, and itemAttributes MUST be verified against your live WHCC sandbox catalog before production use.",
+  "presetVersion": "1.0",
+  "contractVersion": "1.0",
+  "provider": "whcc",
+  "region": "us",
+  "shippingServices": [
+    { "code": "Economy", "label": "WHCC Economy Ground" },
+    { "code": "Standard", "label": "WHCC Standard Tracked" },
+    { "code": "Express", "label": "WHCC Express Air" }
+  ],
+  "mappings": [
+    {
+      "id": "whcc-lustre-4x6",
+      "label": "4x6 in Lustre Photographic Print (verify UID)",
+      "recommendedTrimMm": { "width": 102, "height": 152 },
+      "recommendedDpi": 300,
+      "externalProductCode": "WHCC-PHOTO-4X6",
+      "externalOptions": { "paper": "lustre" },
+      "defaultShippingServiceCode": "Standard"
+    },
+    {
+      "id": "whcc-lustre-5x7",
+      "label": "5x7 in Lustre Photographic Print (verify UID)",
+      "recommendedTrimMm": { "width": 127, "height": 178 },
+      "recommendedDpi": 300,
+      "externalProductCode": "WHCC-PHOTO-5X7",
+      "externalOptions": { "paper": "lustre" },
+      "defaultShippingServiceCode": "Standard"
+    },
+    {
+      "id": "whcc-matte-8x10",
+      "label": "8x10 in Deep Matte Photographic Print (verify UID)",
+      "recommendedTrimMm": { "width": 203, "height": 254 },
+      "recommendedDpi": 300,
+      "externalProductCode": "WHCC-PHOTO-8X10",
+      "externalOptions": { "paper": "deep_matte" },
+      "defaultShippingServiceCode": "Standard"
+    }
+  ]
+}
