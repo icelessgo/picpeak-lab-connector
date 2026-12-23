@@ -14,7 +14,7 @@ Drop-in Tier 1 DIY setup for **WHCC** (`test` sandbox and `live` production), fo
      -e LAB_PROVIDER=whcc \
      -e LAB_MODE=test \
      -e WHCC_API_KEY=<your-whcc-sandbox-bearer-token> \
-     ghcr.io/<owner>/picpeak-lab-connector:v1 --init
+     ghcr.io/icelessgo/picpeak-lab-connector:v0.2.0 --init
 
    # Or locally with Node 22+
    LAB_PROVIDER=whcc LAB_MODE=test WHCC_API_KEY=<your-whcc-sandbox-bearer-token> node ../../bin/cli.js --init
