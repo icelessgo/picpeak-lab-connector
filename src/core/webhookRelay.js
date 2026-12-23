@@ -5,7 +5,7 @@ const { ConfigurationError, ConnectorError } = require('../contract/errors');
 const { CONTRACT_VERSION, SIGNATURE_HEADER, validateWebhookEvent } = require('../contract/schema');
 const { signConnectorPayload } = require('../contract/hmac');
 const { canonicalizeJson } = require('./idempotencyCache');
-const { redactSecret } = require('../adapters/prodigi/client');
+const { redactSecret } = require('../adapters/shared/httpClient');
 
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_BASE_DELAY_MS = 200;

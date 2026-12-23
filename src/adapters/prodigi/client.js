@@ -1,7 +1,16 @@
 'use strict';
 
-const { ConnectorError, ConfigurationError, ModeMismatchError, UnauthorizedError } = require('../../contract/errors');
+const { ConfigurationError, ModeMismatchError, UnauthorizedError } = require('../../contract/errors');
 const { MODES } = require('../../contract/schema');
+const {
+  LOOPBACK_HOSTS,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  getOppositeMode: getOppositeModeShared,
+  redactSecret,
+  validateOverrideUrl: validateOverrideUrlShared,
+  createJsonHttpClient
+} = require('../shared/httpClient');
 
 /**
  * Official Prodigi API v5 base URL.
@@ -25,15 +34,8 @@ const PRODIGI_ENV_LABELS = Object.freeze({
   live: 'LIVE'
 });
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
-const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
-
 function getOppositeMode(mode) {
-  if (!MODES.includes(mode)) {
-    throw new ConfigurationError(`Invalid mode "${mode}" for Prodigi client`);
-  }
-  return mode === 'test' ? 'live' : 'test';
+  return getOppositeModeShared(mode, 'Prodigi');
 }
 
 /**
@@ -68,44 +70,27 @@ function assertProdigiV5KeyPrefix(mode, apiKey) {
   return clean;
 }
 
-function validateOverrideUrl(overrideUrl, { mode = null, label = 'Prodigi apiBaseUrlOverride' } = {}) {
-  const trimmed = String(overrideUrl).trim();
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new ConfigurationError(`${label} must be a valid HTTP(S) URL`);
-  }
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw new ConfigurationError(`${label} must use http:// or https://`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new ConfigurationError(`${label} must not contain embedded credentials`);
-  }
-  if (parsed.search || parsed.hash) {
-    throw new ConfigurationError(`${label} must not include query strings or fragments`);
-  }
-  const hostname = parsed.hostname.toLowerCase();
-  if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(hostname)) {
+function checkProdigiCrossPin(parsed, hostname, mode, label) {
+  const oppositeV4Sandbox = 'api.sandbox.prodigi.com';
+  const oppositeV4Live = 'api.prodigi.com';
+  if (mode === 'test' && hostname === oppositeV4Live && parsed.pathname.startsWith('/v4')) {
     throw new ConfigurationError(
-      `${label} may only use http:// for loopback hosts (127.0.0.1, localhost, [::1]); use https:// otherwise`
+      `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeV4Live}"`
     );
   }
-  if (mode !== null && MODES.includes(mode)) {
-    const oppositeV4Sandbox = 'api.sandbox.prodigi.com';
-    const oppositeV4Live = 'api.prodigi.com';
-    if (mode === 'test' && hostname === oppositeV4Live && parsed.pathname.startsWith('/v4')) {
-      throw new ConfigurationError(
-        `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeV4Live}"`
-      );
-    }
-    if (mode === 'live' && hostname === oppositeV4Sandbox) {
-      throw new ConfigurationError(
-        `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeV4Sandbox}"`
-      );
-    }
+  if (mode === 'live' && hostname === oppositeV4Sandbox) {
+    throw new ConfigurationError(
+      `${label} cannot cross-pin mode "${mode}" to opposite Prodigi host "${oppositeV4Sandbox}"`
+    );
   }
-  return trimmed.replace(/\/+$/, '');
+}
+
+function validateOverrideUrl(overrideUrl, { mode = null, label = 'Prodigi apiBaseUrlOverride' } = {}) {
+  return validateOverrideUrlShared(overrideUrl, {
+    mode,
+    label,
+    checkCrossPin: checkProdigiCrossPin
+  });
 }
 
 function resolveProdigiBaseUrl(mode, overrideUrl = null) {
@@ -118,49 +103,8 @@ function resolveProdigiBaseUrl(mode, overrideUrl = null) {
   return PRODIGI_V5_BASE_URL;
 }
 
-function redactSecret(text, secret) {
-  const safe = String(text || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-  if (!secret || typeof secret !== 'string' || secret.length === 0) {
-    return safe;
-  }
-  return safe.split(secret).join('[REDACTED]');
-}
-
-async function readResponseWithCap(response, maxBytes) {
-  if (!response.body) {
-    return Buffer.alloc(0);
-  }
-  const reader = response.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new ConnectorError(
-            `Prodigi response exceeded ${maxBytes} bytes`,
-            502,
-            'PRODIGI_RESPONSE_TOO_LARGE'
-          );
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks);
-}
-
 /**
- * Thin native-`fetch` Prodigi v5 HTTP client.
- * - Uses `https://api.prodigi.com/v5` for both sandbox and live (`sandbox_` vs `live_` key prefix).
- * - Rejects redirects (`redirect: 'manual'`), enforces bounded timeout covering both
- *   headers and body read, enforces 2 MiB response cap, and redacts API keys before slicing.
+ * Thin native-`fetch` Prodigi v5 HTTP client backed by `shared/httpClient.js`.
  *
  * @param {{
  *   mode: 'test'|'live',
@@ -183,101 +127,18 @@ function createProdigiClient({
   if (typeof apiKey !== 'string' || apiKey.trim().length === 0) {
     throw new ConfigurationError('Prodigi API key is required', 'MISSING_API_KEY');
   }
-  if (typeof fetchImpl !== 'function') {
-    throw new ConfigurationError('Native fetch implementation is unavailable');
-  }
 
-  const boundedTimeoutMs = Math.max(250, Math.min(30_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
-  const boundedMaxBytes = Math.max(1024, Math.min(10 * 1024 * 1024, Number(maxResponseBytes) || DEFAULT_MAX_RESPONSE_BYTES));
   const cleanApiKey = apiKey.trim();
-
-  async function request(method, apiPath, { query = null, body = null, headers: extraHeaders = {} } = {}) {
-    const normalizedPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
-    const url = new URL(`${baseUrl}${normalizedPath}`);
-    if (query && typeof query === 'object') {
-      for (const [key, value] of Object.entries(query)) {
-        if (value !== undefined && value !== null) {
-          url.searchParams.set(key, String(value));
-        }
-      }
-    }
-
-    const headers = {
-      accept: 'application/json',
-      'x-api-key': cleanApiKey,
-      ...extraHeaders
-    };
-    let encodedBody;
-    if (body !== null && body !== undefined) {
-      headers['content-type'] = 'application/json';
-      encodedBody = JSON.stringify(body);
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(
-        new ConnectorError('Prodigi API request timed out', 504, 'PRODIGI_TIMEOUT')
-      );
-    }, boundedTimeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
-
-    let response;
-    let rawBuf;
-    try {
-      response = await fetchImpl(url.toString(), {
-        method,
-        headers,
-        body: encodedBody,
-        redirect: 'manual',
-        signal: controller.signal
-      });
-
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel?.().catch(() => {});
-        throw new ConnectorError(
-          `Prodigi API returned disallowed redirect (HTTP ${response.status})`,
-          502,
-          'PRODIGI_REDIRECT_REJECTED'
-        );
-      }
-
-      rawBuf = await readResponseWithCap(response, boundedMaxBytes);
-    } catch (err) {
-      if (err instanceof ConnectorError) {
-        throw err;
-      }
-      if (controller.signal.aborted && controller.signal.reason instanceof ConnectorError) {
-        throw controller.signal.reason;
-      }
-      const message = redactSecret(err?.message || 'Network failure', cleanApiKey);
-      throw new ConnectorError(`Prodigi request failed: ${message}`, 502, 'PRODIGI_TRANSPORT_ERROR');
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const text = rawBuf.toString('utf8');
-    let json = null;
-    if (text.trim().length > 0) {
-      try {
-        json = JSON.parse(text);
-      } catch {
-        if (response.status >= 200 && response.status < 300) {
-          throw new ConnectorError(
-            'Prodigi API returned invalid JSON',
-            502,
-            'PRODIGI_INVALID_RESPONSE'
-          );
-        }
-      }
-    }
-
-    return {
-      status: response.status,
-      ok: response.status >= 200 && response.status < 300,
-      json,
-      text: redactSecret(text, cleanApiKey).slice(0, 500)
-    };
-  }
+  const { request } = createJsonHttpClient({
+    providerLabel: 'Prodigi',
+    errorPrefix: 'PRODIGI',
+    baseUrl,
+    defaultHeaders: { 'x-api-key': cleanApiKey },
+    secretToRedact: cleanApiKey,
+    timeoutMs,
+    maxResponseBytes,
+    fetchImpl
+  });
 
   return {
     baseUrl,

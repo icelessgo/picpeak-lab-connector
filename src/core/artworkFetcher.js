@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { Readable, Transform } = require('node:stream');
 const { ConnectorError, ConfigurationError } = require('../contract/errors');
 const { signConnectorPayload } = require('../contract/hmac');
-const { redactSecret } = require('../adapters/prodigi/client');
+const { redactSecret } = require('../adapters/shared/httpClient');
 
 const DEFAULT_MAX_GRANTS = 1000;
 const DEFAULT_GRANT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours

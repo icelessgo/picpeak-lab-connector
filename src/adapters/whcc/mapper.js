@@ -1,10 +1,18 @@
 'use strict';
 
-const crypto = require('node:crypto');
 const { ConnectorError } = require('../../contract/errors');
 const { CONTRACT_VERSION } = require('../../contract/schema');
 const { canonicalizeJson } = require('../../core/idempotencyCache');
-const { redactSecret } = require('./client');
+const { redactSecret } = require('../shared/httpClient');
+const {
+  DEFAULT_QUOTE_TTL_MS: QUOTE_TTL_MS,
+  sha256Hex,
+  getCurrencyMinorDigits,
+  majorToMinorUnits: majorToMinorUnitsShared,
+  normalizeIdempotencyKey,
+  normalizeIsoTimestamp,
+  sanitizeTrackingUrl
+} = require('../shared/mapping');
 
 /**
  * WHCC Fulfillment API (`2026-10`) <-> `print-lab-connector/v1` mapper.
@@ -12,99 +20,20 @@ const { redactSecret } = require('./client');
  * live `POST /v1/commerce/configured-products` + `submissions/calculate` responses.
  */
 
-const ZERO_DECIMAL_CURRENCIES = new Set([
-  'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW',
-  'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'
-]);
-const THREE_DECIMAL_CURRENCIES = new Set([
-  'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'
-]);
-
-const QUOTE_TTL_MS = 15 * 60 * 1000;
 const WHCC_MAX_IDEMPOTENCY_LEN = 100;
 
-function sha256Hex(value) {
-  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-function getCurrencyMinorDigits(currency) {
-  const code = String(currency || '').toUpperCase();
-  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
-  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
-  return 2;
-}
-
-/**
- * Exact BigInt major-unit decimal string -> integer minor units (half-up rounding).
- */
 function majorToMinorUnits(amount, currency = 'USD') {
-  const raw = typeof amount === 'number' && Number.isFinite(amount)
-    ? String(amount)
-    : typeof amount === 'string'
-      ? amount.trim()
-      : '';
-  if (!/^\d+(?:\.\d+)?$/.test(raw)) {
-    throw new ConnectorError(
-      `Invalid monetary amount from WHCC: "${String(amount)}"`,
-      502,
-      'WHCC_INVALID_RESPONSE'
-    );
-  }
-  const digits = getCurrencyMinorDigits(currency);
-  const [intPart, fracPart = ''] = raw.split('.');
-  const scale = 10n ** BigInt(digits);
-  let minorBigInt = BigInt(intPart) * scale;
-
-  if (digits > 0) {
-    const padded = fracPart.padEnd(digits + 1, '0');
-    const kept = BigInt(padded.slice(0, digits));
-    const roundDigit = Number(padded[digits]);
-    minorBigInt += roundDigit >= 5 ? kept + 1n : kept;
-  } else if (fracPart.length > 0 && Number(fracPart[0]) >= 5) {
-    minorBigInt += 1n;
-  }
-
-  if (minorBigInt > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new ConnectorError('Monetary amount exceeds safe integer range', 502, 'WHCC_INVALID_RESPONSE');
-  }
-  return Number(minorBigInt);
+  return majorToMinorUnitsShared(amount, currency, {
+    providerLabel: 'WHCC',
+    errorCode: 'WHCC_INVALID_RESPONSE'
+  });
 }
 
 function normalizeWhccIdempotencyKey(idempotencyKey) {
-  if (idempotencyKey.length <= WHCC_MAX_IDEMPOTENCY_LEN && !idempotencyKey.startsWith('wh-')) {
-    return idempotencyKey;
-  }
-  return `wh-${sha256Hex(idempotencyKey).slice(0, 64)}`;
-}
-
-function normalizeIsoTimestamp(value, fallbackIso) {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    return fallbackIso;
-  }
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) {
-    return fallbackIso;
-  }
-  return new Date(parsed).toISOString();
-}
-
-function sanitizeTrackingUrl(value) {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > 512) return undefined;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
-    if (code < 32 || code === 127) return undefined;
-  }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return undefined;
-  }
-  if (parsed.protocol !== 'https:') return undefined;
-  if (parsed.username || parsed.password) return undefined;
-  return trimmed;
+  return normalizeIdempotencyKey(idempotencyKey, {
+    prefix: 'wh-',
+    maxLength: WHCC_MAX_IDEMPOTENCY_LEN
+  });
 }
 
 /**
